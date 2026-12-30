@@ -58,6 +58,7 @@
         /* On <html>, because that is what scrolls the page. The gutter stops a sideways jump on computers. */
         html { scrollbar-gutter: stable; }
         html.modal-open { overflow: hidden; }
+        .drop-target { border-color: #3b82f6 !important; background: rgb(59 130 246 / 0.1); }
         /* Forms and details scroll up and down only. */
         .modal-panel, #detail-panel { overflow-x: hidden; overscroll-behavior: contain; touch-action: pan-y pinch-zoom; }
         .modal-panel form, .modal-panel fieldset, .modal-panel .grid > * { min-width: 0; }
@@ -71,6 +72,7 @@
             .card-actions { opacity: 0; }
             .group:hover .card-actions, .card-actions:focus-within { opacity: 1; }
         }
+        @media (hover: none) { .mouse-only { display: none; } }
         @media (pointer: coarse) {
             nav button:not(.hidden), .card-actions button, .modal-close, #detail-actions button, #trash-list button, #toast-banner button:not(.hidden) {
                 display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px;
@@ -277,6 +279,24 @@
                 </button>
             </div>
             <form id="add-form" class="p-6 space-y-4">
+                <div>
+                    <div id="photo-drop" class="flex items-center gap-4 p-3 rounded-lg border-2 border-dashed border-slate-300 dark:border-slate-700">
+                        <img id="photo-preview" alt="Photo preview" class="w-24 h-24 flex-shrink-0 object-cover rounded-lg bg-slate-100 dark:bg-slate-800">
+                        <div class="min-w-0">
+                            <div class="flex flex-wrap gap-2">
+                                <button type="button" id="photo-choose-btn" class="px-4 py-2 min-h-[44px] rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-medium text-blue-600 dark:text-blue-400">Choose photo</button>
+                                <button type="button" id="photo-remove-btn" class="px-4 py-2 min-h-[44px] rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-medium text-red-600 dark:text-red-400">Remove</button>
+                            </div>
+                            <p class="mouse-only mt-2 text-xs text-slate-500 dark:text-slate-400">Or drag a photo here, or paste one.</p>
+                        </div>
+                        <input type="file" id="photo-file" accept="image/*" class="hidden">
+                    </div>
+                    <p id="photo-message" role="status" class="hidden mt-2 text-sm"></p>
+                    <details id="photo-link-details" class="mt-2 text-sm text-slate-500 dark:text-slate-400">
+                        <summary class="cursor-pointer py-1">Use a link instead</summary>
+                        <input type="url" id="photo-link" aria-label="Photo link" placeholder="https://" class="mt-1 w-full px-3 py-2 border rounded-lg dark:bg-slate-800 dark:border-slate-700 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none">
+                    </details>
+                </div>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Brand *</label><input type="text" name="Brand" required class="w-full px-3 py-2 border rounded-lg dark:bg-slate-800 dark:border-slate-700 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"></div>
                     <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Model *</label><input type="text" name="Model" required class="w-full px-3 py-2 border rounded-lg dark:bg-slate-800 dark:border-slate-700 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"></div>
@@ -285,7 +305,6 @@
                     <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Movement</label><input type="text" name="Movement" placeholder="e.g. Automatic, Quartz" class="w-full px-3 py-2 border rounded-lg dark:bg-slate-800 dark:border-slate-700 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"></div>
                     <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Purchase Date</label><input type="date" name="Purchase Date" class="w-full px-3 py-2 border rounded-lg dark:bg-slate-800 dark:border-slate-700 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"></div>
                     <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Lug-To-Lug</label><input type="text" name="Lug-To-Lug" placeholder="e.g. 47mm" class="w-full px-3 py-2 border rounded-lg dark:bg-slate-800 dark:border-slate-700 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"></div>
-                    <div><label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Image URL</label><input type="url" name="ImageURL" class="w-full px-3 py-2 border rounded-lg dark:bg-slate-800 dark:border-slate-700 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"></div>
                     
                     <!-- Status and Sold Price -->
                     <div>
@@ -398,7 +417,7 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=7"></script>
+    <script type="module" src="app.js?v=8"></script>
     <script>
         // Kept apart from app.js so that updates still arrive if app.js itself ever breaks.
         if ('serviceWorker' in navigator) {

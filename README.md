@@ -21,6 +21,8 @@ A modern, serverless Progressive Web App (PWA) designed to track and visualize a
 
     CSV Export: Download the whole collection from the Account menu.
 
+    Photo Upload: Take or choose a photo on your phone, or drag, paste or choose one on a computer. Photos are shrunk before uploading, and hidden data such as location is removed.
+
     Google Drive Integration: Automatically converts standard Drive sharing links into high-speed thumbnails.
 
     Collection Analytics: Real-time stats on total pieces, favorite brands, most common movements, latest acquisitions, and total realized sold value.
@@ -77,6 +79,8 @@ npx tailwindcss@3.4.17 --minify -o styles.css
 ## 🗂 How the data is stored
 
 Each watch is a document in the `watches` collection, with fields such as `Brand`, `Case Size` and `Purchase Date` (YYYY-MM-DD), plus any custom fields added in the app. Names starting with `_` are internal; `_deletedAt` is set when a watch is deleted.
+
+Uploaded photos are in `photos`, as a large and a small JPEG, and the watch's `ImageURL` is then `photo:ID`. The CSV export does not include photos, so keep your originals.
 
 Purchase prices and the gift mark are in `watchCosts`, under the same document ID as the watch. They are separate because anyone can read `watches`.
 

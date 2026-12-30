@@ -19,6 +19,13 @@ service cloud.firestore {
       allow read, write: if isOwner();
     }
 
+    // Uploaded photos. Visitors can open one only through a watch that shows it; they cannot list them.
+    // If you make the collection private, change "if true" to "if isOwner()" here too.
+    match /photos/{photoId} {
+      allow get: if true;
+      allow list, write: if isOwner();
+    }
+
     // Never holds data. The app reads it to find out whether the signed-in user is the owner.
     match /private/access {
       allow get: if isOwner();

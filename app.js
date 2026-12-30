@@ -3,7 +3,7 @@ import {
     signInWithEmailAndPassword, sendPasswordResetEmail, signOut, connectAuthEmulator,
     initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator,
     collection, doc, query, where, onSnapshot, updateDoc, deleteField, FieldPath,
-    serverTimestamp, writeBatch, getDocFromServer
+    serverTimestamp, writeBatch, getDocFromServer, getDocFromCache
 } from './vendor/firebase.js';
 import { firebaseConfig } from './firebase-config.js';
 
@@ -17,6 +17,8 @@ const IGNORE_KEYS = ['Brand', 'Model', 'Reference', 'ImageURL', 'Notes', 'Status
 
 const NO_IMAGE = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400"><rect width="600" height="400" fill="#1e293b"/><text x="300" y="210" fill="#94a3b8" font-family="sans-serif" font-size="28" text-anchor="middle">No image</text></svg>');
 
+const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+
 // --- STATE ---
 let auth = null;
 let db = null;
@@ -29,6 +31,9 @@ let currentSort = 'date-desc';
 let editId = null;
 let editOriginal = {};
 let quickSoldId = null;
+let keptPhoto = '';       // form: the uploaded photo the watch already has, as "photo:ID"
+let newPhoto = null;      // form: { id, full, thumb } chosen but not saved yet
+let photoRun = 0;
 let shownWatches = [];    // the gallery's current list, in order
 let fromServer = false;   // whether the list has been confirmed by the server
 let unsubscribe = null;
@@ -319,6 +324,67 @@ function updateWatch(id, changes) {
 
 const costRef = (id) => doc(db, 'watchCosts', id);
 
+// --- UPLOADED PHOTOS ---
+// Stored in "photos" as two shrunken JPEGs: ID for the details page and ID_thumb for the cards.
+// The watch's ImageURL is then "photo:ID". A photo is never changed, only replaced by a new one.
+const MAX_PHOTO_CHARS = 900000; // a Firestore document holds at most 1 MiB
+const photoRef = (id) => doc(db, 'photos', id);
+const photoId = (imageUrl) => String(imageUrl || '').match(/^photo:([\w-]+)$/)?.[1] || null;
+const photoData = new Map();
+
+async function loadPhoto(id) {
+    if (photoData.has(id)) return photoData.get(id);
+    const snap = await getDocFromCache(photoRef(id)).catch(() => getDocFromServer(photoRef(id)));
+    const data = String(snap.data()?.data || '');
+    if (!data.startsWith('data:image/jpeg;base64,')) throw new Error('Photo not found');
+    photoData.set(id, data);
+    return data;
+}
+
+// Card photos load when they are about to be seen.
+const photoObserver = new IntersectionObserver(entries => entries.forEach(({ isIntersecting, target }) => {
+    if (!isIntersecting) return;
+    photoObserver.unobserve(target);
+    loadPhoto(target.dataset.photo).catch(() => NO_IMAGE).then(src => { target.src = src; });
+}), { rootMargin: '400px' });
+
+async function shrinkPhoto(file) {
+    const url = URL.createObjectURL(file);
+    try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        // Redrawing also drops hidden details such as the location where the photo was taken.
+        const draw = (maxSide, quality) => {
+            const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+            canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#fff'; // transparent images would turn black in a JPEG
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            return canvas.toDataURL('image/jpeg', quality);
+        };
+        let full = '';
+        for (const [side, quality] of [[1800, 0.85], [1800, 0.7], [1400, 0.7], [1000, 0.6]]) {
+            full = draw(side, quality);
+            if (full.length <= MAX_PHOTO_CHARS) break;
+        }
+        return { full, thumb: draw(800, 0.75) };
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+function deletePhoto(batch, imageUrl) {
+    const id = photoId(imageUrl);
+    if (!id) return;
+    batch.delete(photoRef(id));
+    batch.delete(photoRef(`${id}_thumb`));
+}
+
 function putCost(batch, id, cost) {
     if (cost.price || cost.gift) batch.set(costRef(id), { ...cost, _updatedAt: serverTimestamp() });
     else batch.delete(costRef(id));
@@ -326,8 +392,8 @@ function putCost(batch, id, cost) {
 
 // Reports success only once the server has accepted the change. While offline, Firestore keeps
 // the change on this device and sends it later, so say exactly that instead of waiting forever.
-async function confirmSave(write, message, action) {
-    const wait = navigator.onLine ? 6000 : 300;
+async function confirmSave(write, message, action, patience = 6000) {
+    const wait = navigator.onLine ? patience : 300;
     const result = await Promise.race([write.then(() => 'saved'), new Promise(done => setTimeout(done, wait, 'pending'))]);
     if (result === 'saved') {
         showToast(`✓ ${message}`, false, action);
@@ -579,6 +645,7 @@ async function purge(id) {
         const batch = writeBatch(db);
         batch.delete(watchRef(id));
         if (costs.has(id)) batch.delete(costRef(id));
+        deletePhoto(batch, findWatch(id)?.ImageURL);
         await confirmSave(batch.commit(), `"${name}" permanently deleted.`);
     } catch (err) {
         showToast(`Could not delete "${name}": ${describeError(err)}`, true);
@@ -706,7 +773,8 @@ function renderDetail() {
     $('detail-prev-btn').disabled = index <= 0;
     $('detail-next-btn').disabled = index < 0 || index === shownWatches.length - 1;
 
-    showDetailPhoto(processImage(watch.ImageURL) || NO_IMAGE, watchName(watch));
+    if (photoId(watch.ImageURL)) showUploadedPhoto(photoId(watch.ImageURL), watchName(watch));
+    else showDetailPhoto(processImage(watch.ImageURL) || NO_IMAGE, watchName(watch));
     if (detailModal.classList.contains('hidden')) openModal(detailModal);
 }
 
@@ -721,6 +789,21 @@ function showDetailPhoto(src, alt) {
     const sharp = new Image();
     sharp.onload = () => { if (photo.dataset.src === src) photo.src = sharp.src; };
     sharp.src = src.replace('&sz=w1000', '&sz=w2000');
+}
+
+async function showUploadedPhoto(id, alt) {
+    const photo = $('detail-photo');
+    if (photo.dataset.src === id) return;
+    photo.dataset.src = id;
+    photo.alt = alt;
+    photo.src = photoData.get(`${id}_thumb`) || BLANK;
+    let shown = photo.src !== BLANK;
+    for (const name of [`${id}_thumb`, id]) {
+        const src = await loadPhoto(name).catch(() => null);
+        if (photo.dataset.src !== id) return; // moved on to another watch
+        if (src) { photo.src = src; shown = true; }
+    }
+    if (!shown) photo.src = NO_IMAGE;
 }
 
 $('detail-photo').addEventListener('error', (e) => { if (e.target.src !== NO_IMAGE) e.target.src = NO_IMAGE; });
@@ -793,9 +876,17 @@ function openForm(watch) {
     addForm.reset();
     customFields.replaceChildren();
     customFieldNames(allWatches).forEach(name => addCustomInput(name, watch?.[name] ?? ''));
-    STANDARD_FIELDS.forEach(name => { addForm.elements[name].value = watch?.[name] ?? ''; });
+    STANDARD_FIELDS.filter(name => name !== 'ImageURL').forEach(name => { addForm.elements[name].value = watch?.[name] ?? ''; });
     addForm.elements['Purchase Date'].value = watch ? formatToISO(getWatchDate(watch)) : '';
     addForm.elements.Status.value = (watch ? isWatchSold(watch) : currentTab === 'sold') ? 'Sold' : 'In Collection';
+    submitBtn.disabled = false;
+    photoRun++;
+    newPhoto = null;
+    keptPhoto = photoId(watch?.ImageURL) ? watch.ImageURL : '';
+    $('photo-link').value = keptPhoto ? '' : watch?.ImageURL || '';
+    $('photo-link-details').open = false;
+    showPhotoMessage('');
+    showPhotoPreview();
     const cost = costs.get(editId);
     costOriginal = { price: cost?.price || '', gift: !!cost?.gift };
     $('form-purchase-price').value = costOriginal.price;
@@ -811,6 +902,88 @@ function openForm(watch) {
     openModal(addModal);
 }
 
+const chosenImage = () => newPhoto ? `photo:${newPhoto.id}` : keptPhoto || $('photo-link').value.trim();
+
+function showPhotoMessage(text, isError = false) {
+    $('photo-message').textContent = text;
+    $('photo-message').className = `${text ? '' : 'hidden '}mt-2 text-sm ${isError ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'}`;
+}
+
+function showPhotoPreview() {
+    const image = chosenImage();
+    const run = photoRun;
+    $('photo-remove-btn').classList.toggle('hidden', !image);
+    $('photo-choose-btn').textContent = image ? 'Replace photo' : 'Choose photo';
+    $('photo-preview').src = newPhoto?.thumb || processImage(image) || NO_IMAGE;
+    if (keptPhoto && !newPhoto) {
+        loadPhoto(`${photoId(keptPhoto)}_thumb`).then(src => { if (run === photoRun) $('photo-preview').src = src; }).catch(() => {});
+    }
+}
+
+async function choosePhoto(file) {
+    if (!file) return;
+    const run = ++photoRun; // ignore the result if the form is closed or another photo is chosen meanwhile
+    submitBtn.disabled = true;
+    showPhotoMessage('Preparing photo...');
+    try {
+        const photo = await shrinkPhoto(file);
+        if (run !== photoRun) return;
+        newPhoto = { id: doc(collection(db, 'photos')).id, ...photo };
+        $('photo-link').value = '';
+        showPhotoMessage('');
+        showPhotoPreview();
+    } catch (err) {
+        console.error(err);
+        if (run === photoRun) showPhotoMessage("This file can't be opened as a photo here. iPhone HEIC photos often don't open on a PC: upload them from the iPhone, or save them as JPEG first.", true);
+    } finally {
+        if (run === photoRun) submitBtn.disabled = false;
+    }
+}
+
+$('photo-choose-btn').addEventListener('click', () => $('photo-file').click());
+$('photo-file').addEventListener('change', (e) => {
+    choosePhoto(e.target.files[0]);
+    e.target.value = ''; // so the same file can be chosen again
+});
+$('photo-remove-btn').addEventListener('click', () => {
+    photoRun++;
+    submitBtn.disabled = false;
+    newPhoto = null;
+    keptPhoto = '';
+    $('photo-link').value = '';
+    showPhotoMessage('');
+    showPhotoPreview();
+});
+$('photo-link').addEventListener('input', () => {
+    if (!$('photo-link').value.trim()) return;
+    photoRun++;
+    submitBtn.disabled = false;
+    newPhoto = null;
+    keptPhoto = '';
+    showPhotoMessage('');
+    showPhotoPreview();
+});
+$('photo-preview').addEventListener('error', (e) => { if (e.target.src !== NO_IMAGE) e.target.src = NO_IMAGE; });
+
+// On a computer: drop a file anywhere on the form, or paste a copied picture.
+const imageIn = (data) => [...(data?.files || [])].find(file => file.type.startsWith('image/') || /\.(heic|heif)$/i.test(file.name));
+const highlightDrop = (on) => $('photo-drop').classList.toggle('drop-target', on);
+addModal.addEventListener('dragover', (e) => { e.preventDefault(); highlightDrop(true); });
+addModal.addEventListener('dragleave', (e) => { if (!addModal.contains(e.relatedTarget)) highlightDrop(false); });
+addModal.addEventListener('drop', (e) => {
+    e.preventDefault(); // otherwise the browser leaves the app to open the file
+    highlightDrop(false);
+    const file = imageIn(e.dataTransfer);
+    if (file) choosePhoto(file);
+    else showPhotoMessage('Drop a photo file saved on your computer.', true);
+});
+document.addEventListener('paste', (e) => {
+    const file = !addModal.classList.contains('hidden') && imageIn(e.clipboardData);
+    if (!file) return;
+    e.preventDefault();
+    choosePhoto(file);
+});
+
 // A gift has no purchase price.
 function updateCostInput() {
     const gift = $('form-gift').checked;
@@ -820,7 +993,7 @@ function updateCostInput() {
 $('form-gift').addEventListener('change', updateCostInput);
 
 function readForm() {
-    return Object.fromEntries([...new FormData(addForm)].map(([key, value]) => [key, value.trim()]));
+    return { ...Object.fromEntries([...new FormData(addForm)].map(([key, value]) => [key, value.trim()])), ImageURL: chosenImage() };
 }
 
 function openEditModal(id) {
@@ -841,21 +1014,30 @@ addForm.addEventListener('submit', async (e) => {
         const costChanged = cost.price !== costOriginal.price || cost.gift !== costOriginal.gift;
         const batch = writeBatch(db); // the watch and its private price are saved together or not at all
         if (costChanged) putCost(batch, id, cost);
+        if (newPhoto) {
+            batch.set(photoRef(newPhoto.id), { data: newPhoto.full });
+            batch.set(photoRef(`${newPhoto.id}_thumb`), { data: newPhoto.thumb });
+            photoData.set(`${newPhoto.id}_thumb`, newPhoto.thumb);
+        }
+        if (values.ImageURL !== editOriginal.ImageURL) deletePhoto(batch, editOriginal.ImageURL);
+        const patience = newPhoto ? 45000 : undefined; // uploads take longer
         if (editId) {
             // Send only what was changed, so edits made on another device are not overwritten.
             const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== (editOriginal[key] ?? '')));
             const changed = Object.keys(changes).length > 0;
             if (changed) batch.update(watchRef(id), ...changeArgs(changes));
-            if (changed || costChanged) await confirmSave(batch.commit(), 'Watch updated.');
+            if (changed || costChanged) await confirmSave(batch.commit(), 'Watch updated.', null, patience);
         } else {
             const watch = Object.fromEntries(Object.entries(values).filter(([, value]) => value !== ''));
             batch.set(watchRef(id), { ...watch, _deletedAt: null, _createdAt: serverTimestamp(), _updatedAt: serverTimestamp() });
-            await confirmSave(batch.commit(), 'Watch added.');
+            await confirmSave(batch.commit(), 'Watch added.', null, patience);
         }
         closeModal(addModal);
         switchTab(values.Status === 'Sold' ? 'sold' : 'active');
     } catch (err) {
-        formError.textContent = `Not saved: ${describeError(err)}`;
+        formError.textContent = err.code === 'permission-denied' && newPhoto
+            ? 'Not saved: the Firestore rules need updating to allow photos (see README.md).'
+            : `Not saved: ${describeError(err)}`;
         formError.classList.remove('hidden');
     } finally {
         submitBtn.disabled = false;
@@ -989,7 +1171,9 @@ function renderCollection(watches) {
     document.getElementById('no-results').classList.add('hidden');
 
     gallery.innerHTML = watches.map(watch => {
-        const imageSrc = processImage(watch.ImageURL) || NO_IMAGE;
+        const photo = photoId(watch.ImageURL) && `${photoId(watch.ImageURL)}_thumb`;
+        const isWaiting = photo && !photoData.has(photo);
+        const imageSrc = photo ? photoData.get(photo) || BLANK : processImage(watch.ImageURL) || NO_IMAGE;
         const isSold = isWatchSold(watch);
         const soldPrice = getSoldPrice(watch);
         const formattedPrice = formatCurrency(soldPrice);
@@ -1061,7 +1245,7 @@ function renderCollection(watches) {
                 ${actionButtonsHtml}
             </div>` : ''}
             <div class="h-56 sm:h-64 overflow-hidden bg-slate-100 dark:bg-slate-800 relative w-full">
-                <img loading="lazy" src="${esc(imageSrc)}" alt="${esc(watch.Model)}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ${isSold ? 'filter brightness-95 saturate-[0.85]' : ''}">
+                <img ${isWaiting ? `data-photo="${esc(photo)}"` : ''} loading="lazy" src="${esc(imageSrc)}" alt="${esc(watch.Model)}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ${isSold ? 'filter brightness-95 saturate-[0.85]' : ''}">
             </div>
             <div class="p-4 sm:p-5 flex-1 flex flex-col min-w-0">
                 <div class="mb-2 min-w-0">
@@ -1077,6 +1261,8 @@ function renderCollection(watches) {
             </div>
         </div>`;
     }).join('');
+    photoObserver.disconnect();
+    gallery.querySelectorAll('[data-photo]').forEach(img => photoObserver.observe(img));
 }
 
 function showError(msg) {

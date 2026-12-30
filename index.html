@@ -179,7 +179,11 @@
     <main id="main" class="pt-3">
         <div id="toolbar" class="hidden mb-4">
             <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
-                <div class="seg" role="group" aria-label="Show">
+                <div id="order-seg" class="seg hidden" role="group" aria-label="Order">
+                    <button data-order="date-asc">Oldest first</button>
+                    <button data-order="date-desc">Newest first</button>
+                </div>
+                <div id="shelf-seg" class="seg" role="group" aria-label="Show">
                     <button data-shelf="active" aria-pressed="true">Owned <span id="active-count">0</span></button>
                     <button data-shelf="sold" aria-pressed="false">Sold <span id="sold-count">0</span></button>
                 </div>
@@ -355,7 +359,7 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=9"></script>
+    <script type="module" src="app.js?v=10"></script>
     <script>
         // Kept apart from app.js so that updates still arrive if app.js itself ever breaks.
         if ('serviceWorker' in navigator) {

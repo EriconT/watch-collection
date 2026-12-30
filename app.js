@@ -28,6 +28,7 @@ let isOwner = false;
 let hasLoaded = false;
 let currentView = 'collection'; // 'collection', 'timeline' or 'stats'
 let currentTab = 'active'; // 'active' or 'sold'
+let timelineOrder = localStorage.getItem('timelineOrder') === 'date-desc' ? 'date-desc' : 'date-asc';
 let currentMovement = '';  // '' shows every movement
 let currentSort = 'date-desc';
 let editId = null;
@@ -312,6 +313,11 @@ function switchTab(tab) {
 $('toolbar').addEventListener('click', (e) => {
     const btn = e.target.closest('button');
     if (btn?.dataset.shelf) switchTab(btn.dataset.shelf);
+    else if (btn?.dataset.order) {
+        timelineOrder = btn.dataset.order;
+        localStorage.setItem('timelineOrder', timelineOrder);
+        filterAndRender();
+    }
     else if (btn && 'movement' in btn.dataset) {
         currentMovement = btn.dataset.movement;
         filterAndRender();
@@ -1259,7 +1265,9 @@ function filterAndRender() {
             fieldNames(watch).some(key => key !== 'ImageURL' && String(watch[key]).toLowerCase().includes(term))
         ), currentSort);
     } else if (currentView === 'timeline') {
-        shownWatches = sortCollection(tabWatches('active'), 'date-asc');
+        const sorted = sortCollection(tabWatches('active'), timelineOrder);
+        const hasDate = (watch) => !!timelineYear(watch);
+        shownWatches = [...sorted.filter(hasDate), ...sorted.filter(watch => !hasDate(watch))]; // undated ones last
     } else {
         shownWatches = sortCollection(subset, 'date-desc');
     }
@@ -1284,7 +1292,10 @@ const SORTS = {
 };
 
 function renderToolbar(subset) {
-    $('toolbar').classList.toggle('hidden', currentView === 'timeline');
+    $('toolbar').classList.remove('hidden');
+    $('shelf-seg').classList.toggle('hidden', currentView === 'timeline'); // the timeline has owned watches only
+    $('order-seg').classList.toggle('hidden', currentView !== 'timeline');
+    document.querySelectorAll('[data-order]').forEach(btn => btn.setAttribute('aria-pressed', btn.dataset.order === timelineOrder));
     $('sort-box').classList.toggle('hidden', currentView !== 'collection');
     $('active-count').textContent = tabWatches('active').length;
     $('sold-count').textContent = tabWatches('sold').length;
@@ -1329,15 +1340,15 @@ function tileHtml(watch) {
         </button>`;
 }
 
+const timelineYear = (watch) => String(formatToISO(getWatchDate(watch))).match(/^\d{4}/)?.[0];
+
 // Years with a few watches tell their stories; busier years show a grid of photos.
 function timelineHtml(watches) {
     const years = new Map();
     watches.forEach(watch => {
-        const year = String(formatToISO(getWatchDate(watch))).match(/^\d{4}/)?.[0] || 'No date';
+        const year = timelineYear(watch) || 'No date';
         years.set(year, [...(years.get(year) || []), watch]);
     });
-    const undated = years.get('No date');
-    if (undated) { years.delete('No date'); years.set('No date', undated); } // last
 
     return [...years].map(([year, items]) => `
         <section class="year border-t border-line pt-3.5 pb-5 lg:py-5">

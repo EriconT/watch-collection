@@ -9,7 +9,7 @@ A modern, serverless Progressive Web App (PWA) designed to track and visualize a
 
     Sold Watches & Archive: Mark watches as "Sold" and record the realization price. Sold watches move out of the collection into their own Sold list, with their own statistics.
 
-    Timeline: See the collection year by year, with the story of each watch. A purchase date of 1 January means "some time that year", so only the year is shown.
+    Timeline: See the collection year by year, oldest or newest first, with the story of each watch. A purchase date of 1 January means "some time that year", so only the year is shown.
 
     Quick Filters and Sorting: Filter by movement with one tap, and sort by Date (Newest/Oldest), Brand (A-Z), Case Size (Small/Large), or Sold Price (High/Low).
 

@@ -54,6 +54,8 @@
         select { -webkit-appearance: none; appearance: none; }
         input[type="date"] { min-width: 0; min-height: 2.625rem; }
         .modal-panel { max-height: 90vh; max-height: calc(100dvh - 2rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
+        .detail-bar { padding-top: calc(env(safe-area-inset-top, 0px) + 0.5rem); }
+        .detail-body { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 1.5rem); }
         #toast-banner { position: fixed; z-index: 110; left: 1rem; right: 1rem; bottom: calc(env(safe-area-inset-bottom, 0px) + 1rem); max-width: 32rem; margin: 0 auto; }
         /* Card buttons appear on hover with a mouse; touch screens have no hover, so they always show there. */
         @media (hover: hover) {
@@ -61,7 +63,7 @@
             .group:hover .card-actions, .card-actions:focus-within { opacity: 1; }
         }
         @media (pointer: coarse) {
-            nav button:not(.hidden), .card-actions button, .modal-close, #trash-list button, #toast-banner button:not(.hidden) {
+            nav button:not(.hidden), .card-actions button, .modal-close, #detail-actions button, #trash-list button, #toast-banner button:not(.hidden) {
                 display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px;
             }
             /* iOS zooms the page when focusing a field with text smaller than 16px. */
@@ -227,6 +229,33 @@
         </div>
     </main>
 
+    <!-- Watch Details: full screen on phones, a window on larger screens. Comes first so the other modals open above it. -->
+    <div id="detail-modal" role="dialog" aria-modal="true" aria-labelledby="detail-model" class="fixed inset-0 z-[100] hidden bg-slate-900/50 backdrop-blur-sm flex items-center justify-center md:p-6">
+        <div id="detail-panel" tabindex="-1" class="bg-white dark:bg-slate-900 w-full h-full md:h-auto md:max-w-4xl md:max-h-[90vh] overflow-y-auto md:rounded-2xl md:shadow-2xl md:border border-slate-200 dark:border-slate-800 outline-none">
+            <div class="detail-bar sticky top-0 z-10 px-3 pb-2 flex items-center justify-between bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+                <button id="detail-close-btn" aria-label="Close details" class="modal-close p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 disabled:opacity-30"><svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+                <span id="detail-position" class="text-xs text-slate-500 dark:text-slate-400"></span>
+                <div class="flex gap-1">
+                    <button id="detail-prev-btn" aria-label="Previous watch" class="modal-close p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 disabled:opacity-30"><svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg></button>
+                    <button id="detail-next-btn" aria-label="Next watch" class="modal-close p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 disabled:opacity-30"><svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg></button>
+                </div>
+            </div>
+            <div class="md:grid md:grid-cols-2">
+                <div class="bg-slate-100 dark:bg-slate-800 flex items-center justify-center">
+                    <img id="detail-photo" alt="" class="w-full max-h-[60vh] md:max-h-[75vh] object-contain">
+                </div>
+                <div class="detail-body p-5 sm:p-6 min-w-0">
+                    <p id="detail-brand" class="text-xs font-bold text-blue-600 dark:text-blue-400 uppercase tracking-widest mb-1 break-words"></p>
+                    <h2 id="detail-model" class="text-2xl font-bold text-slate-900 dark:text-white leading-tight break-words"></h2>
+                    <p id="detail-reference" class="text-sm text-slate-500 dark:text-slate-400 mt-1 font-mono break-all"></p>
+                    <dl id="detail-fields" class="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 gap-4 text-sm"></dl>
+                    <p id="detail-notes" class="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800 text-sm text-slate-600 dark:text-slate-300 whitespace-pre-line break-words"></p>
+                    <div id="detail-actions" class="mt-6 flex flex-wrap gap-2"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Add / Edit Modal -->
     <div id="add-modal" class="fixed inset-0 z-[100] hidden bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-xl modal-panel overflow-y-auto border border-slate-200 dark:border-slate-800">
@@ -343,7 +372,7 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=3"></script>
+    <script type="module" src="app.js?v=4"></script>
     <script>
         // Kept apart from app.js so that updates still arrive if app.js itself ever breaks.
         if ('serviceWorker' in navigator) {

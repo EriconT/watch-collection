@@ -27,6 +27,8 @@ let currentSort = 'date-desc';
 let editId = null;
 let editOriginal = {};
 let quickSoldId = null;
+let shownWatches = [];    // the gallery's current list, in order
+let fromServer = false;   // whether the list has been confirmed by the server
 let unsubscribe = null;
 let authRun = 0;
 
@@ -56,6 +58,7 @@ const quickSoldPrice = $('quick-sold-price');
 const confirmQuickSoldBtn = $('confirm-quick-sold-btn');
 const quickSoldSpinner = $('quick-sold-spinner');
 const accountModal = $('account-modal');
+const detailModal = $('detail-modal');
 const signInMessage = $('sign-in-message');
 const htmlElement = document.documentElement;
 
@@ -133,22 +136,21 @@ function getSoldPrice(watch) {
     return String(price).trim();
 }
 
+// Reads both 1,250.00 and 1.250,00: the last separator is the decimal point unless three digits follow it.
 function parsePriceValue(priceStr) {
-    if (!priceStr) return 0;
-    const cleaned = String(priceStr).replace(/[^0-9.-]+/g, '');
-    const parsed = parseFloat(cleaned);
-    return isNaN(parsed) ? 0 : parsed;
+    let text = String(priceStr ?? '').replace(/[^0-9.,]/g, '');
+    const decimal = text.match(/[.,](\d{1,2})$/);
+    if (decimal) text = text.slice(0, -decimal[0].length).replace(/[.,]/g, '') + '.' + decimal[1];
+    else text = text.replace(/[.,]/g, '');
+    return parseFloat(text) || 0;
 }
 
+// Adds "$" to plain numbers. Anything typed with its own currency is shown as typed.
 function formatCurrency(priceStr) {
-    if (!priceStr) return '';
-    const trimmed = String(priceStr).trim();
-    if (trimmed.startsWith('$')) return trimmed;
+    const trimmed = String(priceStr ?? '').trim();
     const num = parsePriceValue(trimmed);
-    if (num > 0) {
-        return '$' + num.toLocaleString('en-US');
-    }
-    return trimmed;
+    if (!/^[\d.,\s]+$/.test(trimmed) || num === 0) return trimmed;
+    return '$' + num.toLocaleString('en-US');
 }
 
 // Smart finder for Date
@@ -286,6 +288,7 @@ function setStatus(text, color) {
 function subscribe() {
     unsubscribe?.();
     hasLoaded = false;
+    fromServer = false;
     // The rules let visitors read only watches that are not deleted, so their query must say so.
     const source = isOwner ? watchesRef() : query(watchesRef(), where('_deletedAt', '==', null));
     unsubscribe = onSnapshot(source, { includeMetadataChanges: true }, snap => {
@@ -298,7 +301,8 @@ function subscribe() {
         else if (hasPendingWrites) setStatus('Saving...', 'blue');
         else setStatus('Live', 'green');
 
-        if (hasLoaded && snap.docChanges().length === 0) return;
+        fromServer = !fromCache;
+        if (hasLoaded && snap.docChanges().length === 0) return renderDetail();
         const docs = snap.docs.map(d => ({ ...d.data(), _id: d.id }));
         allWatches = docs.filter(w => !w._deletedAt);
         deletedWatches = docs.filter(w => w._deletedAt);
@@ -319,6 +323,7 @@ function showCollection() {
     sortSelect.value = currentSort;
     renderTrash();
     filterAndRender();
+    renderDetail();
 }
 
 // --- ACCOUNT ---
@@ -450,11 +455,13 @@ gallery.addEventListener('error', (e) => {
 }, true);
 
 // --- WATCH ACTIONS ---
+const ACTIONS = { view: openDetail, edit: openEditModal, sold: openSoldModal, restore: returnToCollection, delete: deleteWatch };
+
 gallery.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
-    if (!btn) return;
-    const run = { edit: openEditModal, sold: openSoldModal, restore: returnToCollection, delete: deleteWatch }[btn.dataset.action];
-    run(btn.dataset.id);
+    const card = e.target.closest('[data-card]');
+    if (btn) ACTIONS[btn.dataset.action](btn.dataset.id);
+    else if (card && !String(getSelection())) openDetail(card.dataset.card); // not when selecting text
 });
 
 async function deleteWatch(id) {
@@ -505,13 +512,126 @@ function openModal(modal) {
 }
 function closeModal(modal) {
     modal.classList.add('hidden');
-    document.body.style.overflow = '';
+    // The details page may still be open underneath.
+    document.body.style.overflow = detailModal.classList.contains('hidden') ? '' : 'hidden';
 }
 [[addModal, 'close-modal-btn'], [soldModal, 'close-sold-modal-btn'], [accountModal, 'close-account-btn']].forEach(([modal, closeId]) => {
     $(closeId).addEventListener('click', () => closeModal(modal));
     modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(modal); });
 });
 $('cancel-quick-sold-btn').addEventListener('click', () => closeModal(soldModal));
+
+document.addEventListener('keydown', (e) => {
+    const top = [accountModal, soldModal, addModal].find(modal => !modal.classList.contains('hidden'));
+    if (top) {
+        if (e.key === 'Escape') closeModal(top);
+    } else if (!detailModal.classList.contains('hidden')) {
+        if (e.key === 'Escape') closeDetail();
+        if (e.key === 'ArrowLeft') stepDetail(-1);
+        if (e.key === 'ArrowRight') stepDetail(1);
+    }
+});
+
+// --- WATCH DETAILS ---
+// The open watch is kept in the address (#watch=ID), so Back closes it and links can be shared.
+function detailId() {
+    const match = location.hash.match(/^#watch=(.+)$/);
+    try { return match && decodeURIComponent(match[1]); } catch { return null; }
+}
+
+const detailUrl = (id) => `#watch=${encodeURIComponent(id)}`;
+
+function openDetail(id) {
+    history.pushState({ detail: true }, '', detailUrl(id));
+    renderDetail();
+    $('detail-panel').scrollTop = 0;
+    $('detail-panel').focus();
+}
+
+function closeDetail() {
+    if (history.state?.detail) return history.back(); // popstate then hides it
+    history.replaceState(null, '', location.pathname + location.search);
+    renderDetail();
+}
+
+function stepDetail(step) {
+    const next = shownWatches[shownWatches.findIndex(w => w._id === detailId()) + step];
+    if (!next || !shownWatches.some(w => w._id === detailId())) return;
+    history.replaceState(history.state, '', detailUrl(next._id));
+    renderDetail();
+    $('detail-panel').scrollTop = 0;
+}
+
+function renderDetail() {
+    const id = detailId();
+    const watch = id && allWatches.find(w => w._id === id);
+    if (!watch) {
+        const wasOpen = !detailModal.classList.contains('hidden');
+        // A shared link may arrive before the data; give up only once the server has answered.
+        if (id && (fromServer || wasOpen)) {
+            history.replaceState(null, '', location.pathname + location.search);
+            if (!wasOpen) showToast('That watch is no longer in the collection.', true);
+        }
+        if (wasOpen) closeModal(detailModal);
+        return;
+    }
+
+    const isSold = isWatchSold(watch);
+    const price = isSold ? formatCurrency(getSoldPrice(watch)) : '';
+    const fields = [
+        ['Status', isSold ? 'Sold' : 'In Collection'],
+        ['Sold Price', price],
+        ['Date Acquired', formatToISO(getWatchDate(watch))],
+        ...fieldNames(watch).filter(key => !IGNORE_KEYS.includes(key) && !DATE_KEYS.includes(key)).map(key => [key, watch[key]])
+    ].filter(([, value]) => String(value ?? '').trim());
+
+    $('detail-brand').textContent = watch.Brand || 'Unknown';
+    $('detail-model').textContent = watch.Model || 'Unknown';
+    $('detail-reference').textContent = watch.Reference || '';
+    $('detail-fields').innerHTML = fields.map(([name, value]) => `
+        <div class="min-w-0"><dt class="text-slate-500 dark:text-slate-400 mb-0.5 break-words">${esc(name)}</dt><dd class="font-medium text-slate-800 dark:text-slate-200 break-words">${esc(value)}</dd></div>`).join('');
+    $('detail-notes').textContent = watch.Notes || '';
+    $('detail-notes').classList.toggle('hidden', !String(watch.Notes || '').trim());
+
+    const button = (action, label, color) => `<button data-action="${action}" class="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-sm font-medium ${color}">${label}</button>`;
+    $('detail-actions').innerHTML = isOwner ? [
+        button('edit', 'Edit', 'text-blue-600 dark:text-blue-400'),
+        isSold ? button('restore', 'Return to Collection', 'text-emerald-700 dark:text-emerald-400') : button('sold', 'Mark as Sold', 'text-amber-700 dark:text-amber-400'),
+        button('delete', 'Delete', 'text-red-600 dark:text-red-400')
+    ].join('') : '';
+
+    const index = shownWatches.findIndex(w => w._id === id);
+    $('detail-position').textContent = index < 0 ? '' : `${index + 1} of ${shownWatches.length}`;
+    $('detail-prev-btn').disabled = index <= 0;
+    $('detail-next-btn').disabled = index < 0 || index === shownWatches.length - 1;
+
+    showDetailPhoto(processImage(watch.ImageURL) || NO_IMAGE, watchName(watch));
+    if (detailModal.classList.contains('hidden')) openModal(detailModal);
+}
+
+// Shows the card's photo at once (it is saved for offline use), then swaps in a sharper one if it loads.
+function showDetailPhoto(src, alt) {
+    const photo = $('detail-photo');
+    if (photo.dataset.src === src) return;
+    photo.dataset.src = src;
+    photo.alt = alt;
+    photo.src = src;
+    if (!src.includes('&sz=w1000')) return;
+    const sharp = new Image();
+    sharp.onload = () => { if (photo.dataset.src === src) photo.src = sharp.src; };
+    sharp.src = src.replace('&sz=w1000', '&sz=w2000');
+}
+
+$('detail-photo').addEventListener('error', (e) => { if (e.target.src !== NO_IMAGE) e.target.src = NO_IMAGE; });
+$('detail-close-btn').addEventListener('click', closeDetail);
+$('detail-prev-btn').addEventListener('click', () => stepDetail(-1));
+$('detail-next-btn').addEventListener('click', () => stepDetail(1));
+detailModal.addEventListener('click', (e) => { if (e.target === detailModal) closeDetail(); });
+$('detail-actions').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (btn) ACTIONS[btn.dataset.action](detailId());
+});
+window.addEventListener('popstate', renderDetail); // also fires when the #hash is edited
 
 function openSoldModal(id) {
     const watch = findWatch(id);
@@ -650,6 +770,7 @@ function filterAndRender() {
     renderStats(subset);
 
     // Render cards
+    shownWatches = filtered;
     renderCollection(filtered);
 }
 
@@ -748,7 +869,7 @@ function renderCollection(watches) {
         const formattedPrice = formatCurrency(soldPrice);
 
         const hasNotes = String(watch.Notes || '').trim() !== '';
-        const notesHtml = hasNotes ? `<div class="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800"><p class="text-sm text-slate-500 dark:text-slate-400 italic">"${esc(watch.Notes)}"</p></div>` : '';
+        const notesHtml = hasNotes ? `<div class="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800"><p class="text-sm text-slate-500 dark:text-slate-400 italic line-clamp-3">"${esc(watch.Notes)}"</p></div>` : '';
 
         const rawDate = getWatchDate(watch);
         const displayDate = formatToISO(rawDate);
@@ -808,7 +929,7 @@ function renderCollection(watches) {
             </button>`;
 
         return `
-        <div class="bg-white dark:bg-slate-900 rounded-xl overflow-hidden shadow-sm hover:shadow-xl dark:shadow-none dark:hover:bg-slate-850 transition-all duration-300 border border-slate-200 dark:border-slate-800 flex flex-col group relative w-full max-w-full ${isSold ? 'border-amber-500/30 dark:border-amber-500/20' : ''}">
+        <div data-card="${esc(watch._id)}" class="cursor-pointer bg-white dark:bg-slate-900 rounded-xl overflow-hidden shadow-sm hover:shadow-xl dark:shadow-none dark:hover:bg-slate-850 transition-all duration-300 border border-slate-200 dark:border-slate-800 flex flex-col group relative w-full max-w-full ${isSold ? 'border-amber-500/30 dark:border-amber-500/20' : ''}">
             ${soldBadgeHtml}
             ${isOwner ? `<div class="absolute top-2 right-2 z-10 flex gap-1 card-actions transition-opacity duration-300 bg-white/90 dark:bg-slate-900/90 backdrop-blur rounded-lg p-1 shadow-md">
                 ${actionButtonsHtml}
@@ -819,7 +940,7 @@ function renderCollection(watches) {
             <div class="p-4 sm:p-5 flex-1 flex flex-col min-w-0">
                 <div class="mb-2 min-w-0">
                     <h3 class="text-[10px] font-bold text-blue-600 dark:text-blue-400 uppercase tracking-widest mb-1 truncate">${esc(watch.Brand || 'Unknown')}</h3>
-                    <h2 class="text-lg sm:text-xl font-bold text-slate-900 dark:text-white leading-tight break-words">${esc(watch.Model || 'Unknown')}</h2>
+                    <h2 class="text-lg sm:text-xl font-bold text-slate-900 dark:text-white leading-tight break-words"><button data-action="view" data-id="${esc(watch._id)}" class="text-left break-words max-w-full">${esc(watch.Model || 'Unknown')}</button></h2>
                     <p class="text-xs text-slate-400 dark:text-slate-500 mt-1 font-mono break-all">${esc(watch.Reference)}</p>
                 </div>
                 ${soldPriceDisplayHtml}

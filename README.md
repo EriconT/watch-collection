@@ -13,6 +13,8 @@ A modern, serverless Progressive Web App (PWA) designed to track and visualize a
 
     Live Sync: Changes appear on every open device, and edits made offline sync when the connection returns.
 
+    Watch Details: Tap a watch for a large photo, full notes and every detail. Each watch has its own link you can share.
+
     Works Offline: Opens instantly, even without a connection, with the watches and photos already seen on that device.
 
     CSV Export: Download the whole collection from the Account menu.

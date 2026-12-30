@@ -1,0 +1,874 @@
+import {
+    initializeApp, initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, onAuthStateChanged,
+    signInWithEmailAndPassword, sendPasswordResetEmail, signOut, connectAuthEmulator,
+    initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator,
+    collection, doc, query, where, onSnapshot, addDoc, updateDoc, deleteDoc, deleteField, FieldPath,
+    serverTimestamp, writeBatch, getDocsFromServer, getDocFromServer
+} from './vendor/firebase.js';
+import { firebaseConfig, SHEET_IMPORT_URL } from './firebase-config.js';
+
+// Each watch is one Firestore document in "watches". Its fields are the watch's details
+// ("Brand", "Case Size", any custom field...). Names starting with "_" are internal.
+const STANDARD_FIELDS = ['Brand', 'Model', 'Reference', 'Case Size', 'Lug-To-Lug', 'Movement', 'Purchase Date', 'ImageURL', 'Status', 'Sold Price', 'Notes'];
+const DATE_KEYS = ['PurchaseDate', 'Date', 'Date Acquired', 'Purchase Date', 'Acquired'];
+const IGNORE_KEYS = ['Brand', 'Model', 'Reference', 'ImageURL', 'Notes', 'Status', 'status', 'Sold', 'sold', 'Sold Price', 'SoldPrice', 'Sale Price', 'SalePrice'];
+
+// --- STATE ---
+let auth = null;
+let db = null;
+let allWatches = [];      // everything not deleted
+let deletedWatches = [];  // owner only
+let isOwner = false;
+let hasLoaded = false;
+let currentTab = 'active'; // 'active' or 'sold'
+let currentSort = 'date-desc';
+let editId = null;
+let editOriginal = {};
+let quickSoldId = null;
+let unsubscribe = null;
+let authRun = 0;
+
+// --- DOM ELEMENTS ---
+const $ = (id) => document.getElementById(id);
+const gallery = $('gallery');
+const dashboard = $('dashboard');
+const loadingIndicator = $('loading-indicator');
+const searchInput = $('search-input');
+const sortSelect = $('sort-select');
+const statusBadge = $('status-badge');
+const themeToggleBtn = $('theme-toggle');
+const sunIcon = $('sun-icon');
+const moonIcon = $('moon-icon');
+const toastBanner = $('toast-banner');
+const toastAction = $('toast-action');
+const addModal = $('add-modal');
+const addForm = $('add-form');
+const submitBtn = $('submit-watch-btn');
+const submitText = $('submit-text');
+const submitSpinner = $('submit-spinner');
+const formError = $('form-error');
+const customFields = $('custom-fields');
+const soldModal = $('sold-modal');
+const quickSoldForm = $('quick-sold-form');
+const quickSoldPrice = $('quick-sold-price');
+const confirmQuickSoldBtn = $('confirm-quick-sold-btn');
+const quickSoldSpinner = $('quick-sold-spinner');
+const accountModal = $('account-modal');
+const signInMessage = $('sign-in-message');
+const importBtn = $('import-btn');
+const htmlElement = document.documentElement;
+
+function showToast(msg, isError = false, action = null) {
+    const color = isError ? 'red' : 'blue';
+    toastBanner.className = {
+        red: 'mb-6 p-4 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-300 flex items-center justify-between text-sm fade-in',
+        blue: 'mb-6 p-4 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300 flex items-center justify-between text-sm fade-in'
+    }[color];
+    $('toast-message').textContent = msg;
+    toastAction.classList.toggle('hidden', !action);
+    toastAction.textContent = action ? action.label : '';
+    toastAction.onclick = action ? () => { toastBanner.classList.add('hidden'); action.run(); } : null;
+    clearTimeout(showToast.timer);
+    showToast.timer = setTimeout(() => toastBanner.classList.add('hidden'), action ? 10000 : 5000);
+}
+
+// --- THEME LOGIC ---
+if (localStorage.getItem('theme') === 'dark' || (!('theme' in localStorage) && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+    enableDarkMode();
+} else {
+    enableLightMode();
+}
+
+themeToggleBtn.addEventListener('click', () => {
+    if (htmlElement.classList.contains('dark')) {
+        enableLightMode(); localStorage.setItem('theme', 'light');
+    } else {
+        enableDarkMode(); localStorage.setItem('theme', 'dark');
+    }
+});
+function enableDarkMode() { htmlElement.classList.add('dark'); moonIcon.classList.add('hidden'); sunIcon.classList.remove('hidden'); }
+function enableLightMode() { htmlElement.classList.remove('dark'); sunIcon.classList.add('hidden'); moonIcon.classList.remove('hidden'); }
+
+// --- HELPER FUNCTIONS ---
+
+// Every value from the database goes through this before it is put into HTML.
+function esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function watchName(watch) {
+    return `${watch?.Brand || ''} ${watch?.Model || ''}`.trim() || 'this watch';
+}
+
+// User-visible field names: standard ones first, then custom ones A-Z.
+function fieldNames(watch) {
+    const keys = Object.keys(watch).filter(key => !key.startsWith('_'));
+    return [...STANDARD_FIELDS.filter(key => keys.includes(key)), ...keys.filter(key => !STANDARD_FIELDS.includes(key)).sort()];
+}
+
+function customFieldNames(watches) {
+    return [...new Set(watches.flatMap(fieldNames))].filter(key => !STANDARD_FIELDS.includes(key)).sort();
+}
+
+function processImage(url) {
+    const cleanUrl = String(url || '').trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) return null;
+    if (cleanUrl.includes('drive.google.com')) {
+        const idMatch = cleanUrl.match(/\/d\/([a-zA-Z0-9_-]+)/);
+        if (idMatch && idMatch[1]) return `https://drive.google.com/thumbnail?id=${idMatch[1]}&sz=w1000`;
+    }
+    return cleanUrl;
+}
+
+function isWatchSold(watch) {
+    if (!watch) return false;
+    const status = String(watch.Status || watch.status || watch.Sold || '').trim().toLowerCase();
+    return status === 'sold' || status === 'yes' || status === 'true';
+}
+
+function getSoldPrice(watch) {
+    if (!watch) return '';
+    const price = watch['Sold Price'] || watch.SoldPrice || watch['Sale Price'] || watch.SalePrice || '';
+    return String(price).trim();
+}
+
+function parsePriceValue(priceStr) {
+    if (!priceStr) return 0;
+    const cleaned = String(priceStr).replace(/[^0-9.-]+/g, '');
+    const parsed = parseFloat(cleaned);
+    return isNaN(parsed) ? 0 : parsed;
+}
+
+function formatCurrency(priceStr) {
+    if (!priceStr) return '';
+    const trimmed = String(priceStr).trim();
+    if (trimmed.startsWith('$')) return trimmed;
+    const num = parsePriceValue(trimmed);
+    if (num > 0) {
+        return '$' + num.toLocaleString('en-US');
+    }
+    return trimmed;
+}
+
+// Smart finder for Date
+function getWatchDate(watch) {
+    return watch.PurchaseDate || watch.Date || watch['Date Acquired'] || watch['Purchase Date'] || watch['Acquired'] || '';
+}
+
+// Smart finder for Size
+function getWatchSize(watch) {
+    const val = watch['Case Size'] || watch['CaseSize'] || watch['Size'] || watch['Diameter'] || '0';
+    return parseFloat(val) || 0;
+}
+
+function getTimestamp(dateStr) {
+    if (!dateStr) return 0;
+    if (typeof dateStr === 'string' && dateStr.includes('-')) return new Date(dateStr).getTime();
+    if (typeof dateStr === 'string' && dateStr.includes('/')) {
+        const parts = dateStr.split('/');
+        if (parts.length === 3) return new Date(`${parts[2]}-${parts[1]}-${parts[0]}`).getTime();
+    }
+    return new Date(dateStr).getTime();
+}
+
+function formatToISO(dateStr) {
+    if (!dateStr) return '';
+    if (typeof dateStr === 'string' && dateStr.includes('T')) {
+        dateStr = dateStr.split('T')[0];
+    }
+    if (typeof dateStr === 'string' && dateStr.includes('-')) return dateStr;
+    if (typeof dateStr === 'string' && dateStr.includes('/')) {
+        const parts = dateStr.split('/');
+        if(parts.length === 3) return `${parts[2]}-${parts[1]}-${parts[0]}`;
+    }
+    return dateStr;
+}
+
+// --- TAB SWITCHING ---
+window.switchTab = switchTab;
+function switchTab(tab) {
+    currentTab = tab;
+
+    const activeTabClass = 'flex items-center justify-center gap-1.5 px-3 py-2 md:py-1.5 rounded-lg bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm transition-all duration-200';
+    const inactiveTabClass = 'flex items-center justify-center gap-1.5 px-3 py-2 md:py-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white transition-all duration-200';
+
+    const activeBtns = document.querySelectorAll('.tab-active-btn');
+    const soldBtns = document.querySelectorAll('.tab-sold-btn');
+
+    if (currentTab === 'active') {
+        activeBtns.forEach(btn => btn.className = 'tab-active-btn ' + activeTabClass);
+        soldBtns.forEach(btn => btn.className = 'tab-sold-btn ' + inactiveTabClass);
+        document.getElementById('no-results-text').textContent = 'No matching watches in active collection.';
+    } else {
+        soldBtns.forEach(btn => btn.className = 'tab-sold-btn ' + activeTabClass);
+        activeBtns.forEach(btn => btn.className = 'tab-active-btn ' + inactiveTabClass);
+        document.getElementById('no-results-text').textContent = 'No sold watches found.';
+    }
+
+    filterAndRender();
+}
+
+// --- SORT LOGIC ---
+function sortCollection(watches, criteria) {
+    return [...watches].sort((a, b) => {
+        switch (criteria) {
+            case 'date-desc':
+                return getTimestamp(getWatchDate(b)) - getTimestamp(getWatchDate(a));
+            case 'date-asc':
+                return getTimestamp(getWatchDate(a)) - getTimestamp(getWatchDate(b));
+            case 'brand-asc':
+                return String(a.Brand || '').localeCompare(String(b.Brand || ''));
+            case 'brand-desc':
+                return String(b.Brand || '').localeCompare(String(a.Brand || ''));
+            case 'size-asc':
+                return getWatchSize(a) - getWatchSize(b);
+            case 'size-desc':
+                return getWatchSize(b) - getWatchSize(a);
+            case 'price-desc':
+                return parsePriceValue(getSoldPrice(b)) - parsePriceValue(getSoldPrice(a));
+            case 'price-asc':
+                return parsePriceValue(getSoldPrice(a)) - parsePriceValue(getSoldPrice(b));
+            default:
+                return 0;
+        }
+    });
+}
+
+// --- DATABASE ---
+
+const watchesRef = () => collection(db, 'watches');
+const watchRef = (id) => doc(db, 'watches', id);
+const findWatch = (id) => [...allWatches, ...deletedWatches].find(w => w._id === id);
+
+// Changes only the given fields. A blank value removes the field.
+function updateWatch(id, changes) {
+    const args = [new FieldPath('_updatedAt'), serverTimestamp()];
+    Object.entries(changes).forEach(([key, value]) => args.push(new FieldPath(key), value === '' ? deleteField() : value));
+    return updateDoc(watchRef(id), ...args);
+}
+
+// Reports success only once the server has accepted the change. While offline, Firestore keeps
+// the change on this device and sends it later, so say exactly that instead of waiting forever.
+async function confirmSave(write, message, action) {
+    const wait = navigator.onLine ? 6000 : 300;
+    const result = await Promise.race([write.then(() => 'saved'), new Promise(done => setTimeout(done, wait, 'pending'))]);
+    if (result === 'saved') {
+        showToast(`✓ ${message}`, false, action);
+    } else {
+        showToast('Saved on this device. It will sync when the connection returns.', false, action);
+        write.catch(err => showToast(`A change was rejected and undone: ${describeError(err)}`, true));
+    }
+}
+
+function describeError(err) {
+    console.error(err);
+    return {
+        'permission-denied': 'this account is not allowed to do that.',
+        'not-found': 'that watch no longer exists.',
+        'unavailable': 'the database cannot be reached.',
+        'resource-exhausted': "today's free Firebase quota is used up."
+    }[err.code] || err.message;
+}
+
+function setStatus(text, color) {
+    statusBadge.textContent = text;
+    statusBadge.className = 'hidden md:block px-3 py-1 rounded-full text-xs font-medium mr-1 ' + {
+        blue: 'bg-blue-50 dark:bg-slate-800 text-blue-600 dark:text-blue-400 animate-pulse',
+        green: 'bg-green-50 text-green-600 dark:bg-green-900/30 dark:text-green-400',
+        amber: 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400',
+        red: 'bg-red-50 text-red-600 dark:bg-red-900/30 dark:text-red-400'
+    }[color];
+}
+
+function subscribe() {
+    unsubscribe?.();
+    hasLoaded = false;
+    // The rules let visitors read only watches that are not deleted, so their query must say so.
+    const source = isOwner ? watchesRef() : query(watchesRef(), where('_deletedAt', '==', null));
+    unsubscribe = onSnapshot(source, { includeMetadataChanges: true }, snap => {
+        const { fromCache, hasPendingWrites } = snap.metadata;
+        if (snap.empty && fromCache) {
+            if (!hasLoaded) showError('You appear to be offline, and no copy is saved on this device yet.');
+            return;
+        }
+        if (fromCache) setStatus(navigator.onLine ? 'Syncing...' : 'Offline', navigator.onLine ? 'blue' : 'amber');
+        else if (hasPendingWrites) setStatus('Saving...', 'blue');
+        else setStatus('Live', 'green');
+
+        if (hasLoaded && snap.docChanges().length === 0) return;
+        const docs = snap.docs.map(d => ({ ...d.data(), _id: d.id }));
+        allWatches = docs.filter(w => !w._deletedAt);
+        deletedWatches = docs.filter(w => w._deletedAt);
+        showCollection();
+    }, err => {
+        const isPrivate = err.code === 'permission-denied' && !isOwner;
+        showError(isPrivate ? 'This collection is private. Sign in to view it.' : describeError(err));
+    });
+}
+
+function showCollection() {
+    hasLoaded = true;
+    loadingIndicator.classList.add('hidden');
+    $('error-message').classList.add('hidden');
+    $('import-panel').classList.toggle('hidden', !(isOwner && SHEET_IMPORT_URL && allWatches.length + deletedWatches.length === 0));
+    gallery.classList.remove('hidden');
+    dashboard.classList.remove('hidden');
+    searchInput.disabled = false;
+    sortSelect.value = currentSort;
+    renderTrash();
+    filterAndRender();
+}
+
+// --- ONE-TIME IMPORT FROM THE OLD GOOGLE SHEET ---
+importBtn.addEventListener('click', async () => {
+    importBtn.disabled = true;
+    importBtn.textContent = 'Importing...';
+    try {
+        if (!(await getDocsFromServer(watchesRef())).empty) throw new Error('the database already has watches in it.');
+        const response = await fetch(SHEET_IMPORT_URL, { cache: 'no-store' });
+        if (!response.ok) throw new Error('the Google Sheet could not be read.');
+        const rows = await response.json();
+        if (!Array.isArray(rows)) throw new Error('the Google Sheet returned an error.');
+
+        const batch = writeBatch(db); // all or nothing
+        let count = 0;
+        rows.forEach(row => {
+            const watch = {};
+            Object.entries(row).forEach(([key, value]) => {
+                const name = key.trim();
+                const text = String(value ?? '').trim();
+                if (!name || name === 'row' || name.startsWith('_') || text === '') return;
+                watch[name] = DATE_KEYS.includes(name) ? formatToISO(text) : text;
+            });
+            if (Object.keys(watch).length === 0) return;
+            if (!watch.Status) watch.Status = 'In Collection';
+            batch.set(watchRef(`sheet-row-${row.row}`), { ...watch, _deletedAt: null, _createdAt: serverTimestamp(), _updatedAt: serverTimestamp() });
+            count++;
+        });
+        await batch.commit();
+        const saved = (await getDocsFromServer(watchesRef())).size;
+        if (saved !== count) throw new Error(`expected ${count} watches but found ${saved}.`);
+        showToast(`✓ Imported ${count} watches from the Google Sheet.`);
+    } catch (err) {
+        showToast(`Import failed: ${describeError(err)}`, true);
+    } finally {
+        importBtn.disabled = false;
+        importBtn.textContent = 'Import from Google Sheet';
+    }
+});
+
+// --- ACCOUNT ---
+async function checkOwner(user) {
+    if (!user) return false;
+    try {
+        await getDocFromServer(doc(db, 'private', 'access')); // the rules allow only the owner to read this
+        localStorage.setItem('ownerUid', user.uid);
+        return true;
+    } catch (err) {
+        if (err.code === 'permission-denied') {
+            localStorage.removeItem('ownerUid');
+            return false;
+        }
+        return localStorage.getItem('ownerUid') === user.uid; // offline: use the last known answer
+    }
+}
+
+async function onUserChanged(user) {
+    const run = ++authRun;
+    const owner = await checkOwner(user);
+    if (run !== authRun) return;
+    isOwner = owner;
+    allWatches = [];
+    deletedWatches = [];
+    $('add-btn').classList.toggle('hidden', !isOwner);
+    $('sign-in-form').classList.toggle('hidden', !!user);
+    $('signed-in-panel').classList.toggle('hidden', !user);
+    $('owner-panel').classList.toggle('hidden', !isOwner);
+    $('not-owner-message').classList.toggle('hidden', !user || isOwner);
+    $('account-email').textContent = user?.email || '';
+    $('account-uid').textContent = user?.uid || '';
+    if (isOwner) closeModal(accountModal);
+    subscribe();
+}
+
+function showSignInMessage(text) {
+    signInMessage.textContent = text;
+    signInMessage.classList.toggle('hidden', !text);
+}
+
+$('account-btn').addEventListener('click', () => { showSignInMessage(''); openModal(accountModal); });
+
+$('sign-in-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!auth) return showSignInMessage('Firebase is not set up yet. See README.md.');
+    $('sign-in-btn').disabled = true;
+    showSignInMessage('');
+    try {
+        await signInWithEmailAndPassword(auth, $('sign-in-email').value.trim(), $('sign-in-password').value);
+        $('sign-in-password').value = '';
+    } catch (err) {
+        showSignInMessage({
+            'auth/invalid-credential': 'Wrong email or password.',
+            'auth/wrong-password': 'Wrong email or password.',
+            'auth/user-not-found': 'Wrong email or password.',
+            'auth/too-many-requests': 'Too many attempts. Wait a few minutes and try again.',
+            'auth/network-request-failed': 'No connection. Try again when you are online.'
+        }[err.code] || err.message);
+    } finally {
+        $('sign-in-btn').disabled = false;
+    }
+});
+
+$('reset-password-btn').addEventListener('click', async () => {
+    const email = $('sign-in-email').value.trim();
+    if (!auth || !email) return showSignInMessage('Enter your email first.');
+    try {
+        await sendPasswordResetEmail(auth, email);
+        showSignInMessage('If that account exists, a reset email is on its way.');
+    } catch (err) {
+        showSignInMessage(err.message);
+    }
+});
+
+$('sign-out-btn').addEventListener('click', async () => {
+    await signOut(auth);
+    closeModal(accountModal);
+});
+
+$('export-btn').addEventListener('click', async () => {
+    const headers = [...STANDARD_FIELDS, ...customFieldNames(allWatches)];
+    const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    const csv = '\ufeff' + [headers.map(cell), ...allWatches.map(w => headers.map(h => cell(w[h])))].map(row => row.join(',')).join('\r\n');
+    const file = new File([csv], `watches-${new Date().toISOString().slice(0, 10)}.csv`, { type: 'text/csv' });
+    // Home Screen apps on iPhone cannot download files, so use the share sheet there.
+    if (navigator.standalone && navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file] }).catch(() => {});
+        return;
+    }
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(file);
+    link.download = file.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+});
+
+function renderTrash() {
+    $('trash-list').innerHTML = deletedWatches.map(w => `
+        <li class="flex items-center justify-between gap-3">
+            <span class="min-w-0 break-words">${esc(watchName(w))}</span>
+            <span class="flex gap-3 flex-shrink-0">
+                <button data-trash="restore" data-id="${esc(w._id)}" class="font-medium text-blue-600 dark:text-blue-400">Restore</button>
+                <button data-trash="purge" data-id="${esc(w._id)}" class="font-medium text-red-600 dark:text-red-400">Delete forever</button>
+            </span>
+        </li>`).join('') || '<li class="text-slate-500 dark:text-slate-400">Nothing here.</li>';
+}
+
+$('trash-list').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-trash]');
+    if (!btn) return;
+    if (btn.dataset.trash === 'restore') undelete(btn.dataset.id);
+    else purge(btn.dataset.id);
+});
+
+// --- WATCH ACTIONS ---
+gallery.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const run = { edit: openEditModal, sold: openSoldModal, restore: returnToCollection, delete: deleteWatch }[btn.dataset.action];
+    run(btn.dataset.id);
+});
+
+async function deleteWatch(id) {
+    const name = watchName(findWatch(id));
+    if (!confirm(`Delete "${name}"? You can restore it later from the Account menu.`)) return;
+    try {
+        await confirmSave(updateWatch(id, { _deletedAt: serverTimestamp() }), `"${name}" deleted.`, { label: 'Undo', run: () => undelete(id) });
+    } catch (err) {
+        showToast(`Could not delete "${name}": ${describeError(err)}`, true);
+    }
+}
+
+async function undelete(id) {
+    const name = watchName(findWatch(id));
+    try {
+        await confirmSave(updateWatch(id, { _deletedAt: null }), `"${name}" restored.`);
+    } catch (err) {
+        showToast(`Could not restore "${name}": ${describeError(err)}`, true);
+    }
+}
+
+async function purge(id) {
+    const name = watchName(findWatch(id));
+    if (!confirm(`Permanently delete "${name}"? This cannot be undone.`)) return;
+    try {
+        await confirmSave(deleteDoc(watchRef(id)), `"${name}" permanently deleted.`);
+    } catch (err) {
+        showToast(`Could not delete "${name}": ${describeError(err)}`, true);
+    }
+}
+
+async function returnToCollection(id) {
+    const name = watchName(findWatch(id));
+    if (!confirm(`Move "${name}" back to your active collection?`)) return;
+    try {
+        await confirmSave(updateWatch(id, { Status: 'In Collection' }), `"${name}" restored to Active Collection.`);
+        switchTab('active');
+    } catch (err) {
+        showToast(`Could not move "${name}": ${describeError(err)}`, true);
+    }
+}
+
+// --- MODALS ---
+function openModal(modal) {
+    modal.classList.remove('hidden');
+    document.body.style.overflow = 'hidden';
+}
+function closeModal(modal) {
+    modal.classList.add('hidden');
+    document.body.style.overflow = '';
+}
+[[addModal, 'close-modal-btn'], [soldModal, 'close-sold-modal-btn'], [accountModal, 'close-account-btn']].forEach(([modal, closeId]) => {
+    $(closeId).addEventListener('click', () => closeModal(modal));
+    modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(modal); });
+});
+$('cancel-quick-sold-btn').addEventListener('click', () => closeModal(soldModal));
+
+function openSoldModal(id) {
+    const watch = findWatch(id);
+    if (!watch) return;
+    quickSoldId = id;
+    $('quick-sold-watch-name').textContent = watchName(watch);
+    quickSoldPrice.value = getSoldPrice(watch);
+    openModal(soldModal);
+    setTimeout(() => quickSoldPrice.focus(), 100);
+}
+
+quickSoldForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = watchName(findWatch(quickSoldId));
+    confirmQuickSoldBtn.disabled = true;
+    quickSoldSpinner.classList.remove('hidden');
+    try {
+        await confirmSave(updateWatch(quickSoldId, { Status: 'Sold', 'Sold Price': quickSoldPrice.value.trim() }), `"${name}" marked as Sold.`);
+        closeModal(soldModal);
+        switchTab('sold');
+    } catch (err) {
+        closeModal(soldModal);
+        showToast(`Could not mark "${name}" as sold: ${describeError(err)}`, true);
+    } finally {
+        confirmQuickSoldBtn.disabled = false;
+        quickSoldSpinner.classList.add('hidden');
+    }
+});
+
+// --- ADD / EDIT FORM ---
+function addCustomInput(name, value = '') {
+    const wrap = document.createElement('div');
+    const label = document.createElement('label');
+    label.className = 'block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.name = name;
+    input.value = value;
+    input.className = addForm.elements.Brand.className;
+    label.append(name, input);
+    wrap.append(label);
+    customFields.append(wrap);
+    return input;
+}
+
+$('add-field-btn').addEventListener('click', () => {
+    const name = (prompt('Name of the new field, for example "Water Resistance":') || '').trim();
+    if (!name) return;
+    const taken = [...STANDARD_FIELDS, ...IGNORE_KEYS, ...DATE_KEYS, ...[...customFields.querySelectorAll('input')].map(i => i.name)];
+    if (name.startsWith('_') || name.length > 40) return alert('Use up to 40 characters, not starting with an underscore.');
+    if (taken.some(t => t.toLowerCase() === name.toLowerCase())) return alert(`"${name}" already exists.`);
+    addCustomInput(name).focus();
+});
+
+function openForm(watch) {
+    editId = watch?._id || null;
+    addForm.reset();
+    customFields.replaceChildren();
+    customFieldNames(allWatches).forEach(name => addCustomInput(name, watch?.[name] ?? ''));
+    STANDARD_FIELDS.forEach(name => { addForm.elements[name].value = watch?.[name] ?? ''; });
+    addForm.elements['Purchase Date'].value = watch ? formatToISO(getWatchDate(watch)) : '';
+    addForm.elements.Status.value = (watch ? isWatchSold(watch) : currentTab === 'sold') ? 'Sold' : 'In Collection';
+    editOriginal = readForm();
+    addModal.querySelector('h3').textContent = editId ? 'Edit Watch' : 'Add New Watch';
+    submitText.textContent = editId ? 'Save Changes' : 'Add Watch';
+    formError.classList.add('hidden');
+    openModal(addModal);
+}
+
+function readForm() {
+    return Object.fromEntries([...new FormData(addForm)].map(([key, value]) => [key, value.trim()]));
+}
+
+function openEditModal(id) {
+    const watch = findWatch(id);
+    if (watch) openForm(watch);
+}
+$('add-btn').addEventListener('click', () => openForm(null));
+
+addForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    formError.classList.add('hidden');
+    submitBtn.disabled = true;
+    submitSpinner.classList.remove('hidden');
+    const values = readForm();
+    try {
+        if (editId) {
+            // Send only what was changed, so edits made on another device are not overwritten.
+            const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== (editOriginal[key] ?? '')));
+            if (Object.keys(changes).length) await confirmSave(updateWatch(editId, changes), 'Watch updated.');
+        } else {
+            const watch = Object.fromEntries(Object.entries(values).filter(([, value]) => value !== ''));
+            await confirmSave(addDoc(watchesRef(), { ...watch, _deletedAt: null, _createdAt: serverTimestamp(), _updatedAt: serverTimestamp() }), 'Watch added.');
+        }
+        closeModal(addModal);
+        switchTab(values.Status === 'Sold' ? 'sold' : 'active');
+    } catch (err) {
+        formError.textContent = `Not saved: ${describeError(err)}`;
+        formError.classList.remove('hidden');
+    } finally {
+        submitBtn.disabled = false;
+        submitSpinner.classList.add('hidden');
+    }
+});
+
+// --- RENDERING ---
+searchInput.addEventListener('input', filterAndRender);
+sortSelect.addEventListener('change', (e) => { currentSort = e.target.value; filterAndRender(); });
+
+function updateBadges() {
+    const activeCount = allWatches.filter(w => !isWatchSold(w)).length;
+    const soldCount = allWatches.filter(w => isWatchSold(w)).length;
+    document.querySelectorAll('.active-count-badge').forEach(el => el.textContent = activeCount);
+    document.querySelectorAll('.sold-count-badge').forEach(el => el.textContent = soldCount);
+}
+
+function filterAndRender() {
+    updateBadges();
+
+    // Filter by active tab (active vs sold)
+    const subset = allWatches.filter(watch => {
+        const sold = isWatchSold(watch);
+        return currentTab === 'sold' ? sold : !sold;
+    });
+
+    // Filter by search term
+    const term = searchInput.value.toLowerCase();
+    let filtered = subset.filter(watch => 
+        fieldNames(watch).some(key => String(watch[key]).toLowerCase().includes(term))
+    );
+
+    // Sort
+    filtered = sortCollection(filtered, currentSort);
+
+    // Render analytics for current tab subset
+    renderStats(subset);
+
+    // Render cards
+    renderCollection(filtered);
+}
+
+function renderStats(watches) {
+    const isSoldTab = currentTab === 'sold';
+    const titleEl = document.getElementById('dashboard-title');
+    const subtitleEl = document.getElementById('dashboard-subtitle');
+
+    if (isSoldTab) {
+        titleEl.textContent = 'Sold Archive Analytics';
+        subtitleEl.textContent = 'Archived Watches';
+        document.getElementById('stat-label-1').textContent = 'Total Sold';
+        document.getElementById('stat-label-2').textContent = 'Total Realized';
+        document.getElementById('stat-label-3').textContent = 'Top Sold Brand';
+        document.getElementById('stat-label-4').textContent = 'Avg Sale Price';
+    } else {
+        titleEl.textContent = 'Collection Analytics';
+        subtitleEl.textContent = 'Active Pieces';
+        document.getElementById('stat-label-1').textContent = 'Total Pieces';
+        document.getElementById('stat-label-2').textContent = 'Top Brand';
+        document.getElementById('stat-label-3').textContent = 'Fav Movement';
+        document.getElementById('stat-label-4').textContent = 'Latest Acquisition';
+    }
+
+    document.getElementById('stat-val-1').textContent = watches.length;
+
+    const brands = {};
+    const movements = {};
+    let totalSoldValue = 0;
+    let soldWithPriceCount = 0;
+
+    watches.forEach(w => {
+        const b = String(w.Brand || 'Unknown').trim();
+        const m = String(w.Movement || 'Unknown').trim();
+        brands[b] = (brands[b] || 0) + 1;
+        movements[m] = (movements[m] || 0) + 1;
+
+        if (isSoldTab) {
+            const priceVal = parsePriceValue(getSoldPrice(w));
+            if (priceVal > 0) {
+                totalSoldValue += priceVal;
+                soldWithPriceCount++;
+            }
+        }
+    });
+
+    const topBrand = Object.keys(brands).length ? Object.keys(brands).reduce((a, b) => brands[a] > brands[b] ? a : b) : '-';
+
+    if (isSoldTab) {
+        document.getElementById('stat-val-2').textContent = totalSoldValue > 0 ? '$' + Math.round(totalSoldValue).toLocaleString('en-US') : '-';
+        document.getElementById('stat-val-3').textContent = topBrand;
+        const avgPrice = soldWithPriceCount > 0 ? totalSoldValue / soldWithPriceCount : 0;
+        document.getElementById('stat-val-4').textContent = avgPrice > 0 ? '$' + Math.round(avgPrice).toLocaleString('en-US') : '-';
+    } else {
+        document.getElementById('stat-val-2').textContent = topBrand;
+        document.getElementById('stat-val-3').textContent = Object.keys(movements).length ? Object.keys(movements).reduce((a, b) => movements[a] > movements[b] ? a : b) : '-';
+
+        const chronWatches = sortCollection(watches, 'date-desc');
+        if(chronWatches[0]) {
+             document.getElementById('stat-val-4').textContent = formatToISO(getWatchDate(chronWatches[0])).slice(0, 4) || '-';
+        } else {
+             document.getElementById('stat-val-4').textContent = '-';
+        }
+    }
+
+    // Brand Bar & Legend
+    const barContainer = document.getElementById('brand-bar');
+    const legendContainer = document.getElementById('brand-legend');
+    barContainer.innerHTML = ''; legendContainer.innerHTML = '';
+
+    if (watches.length === 0) return;
+
+    const colors = ['bg-slate-800 dark:bg-slate-600', 'bg-blue-600 dark:bg-blue-500', 'bg-slate-500 dark:bg-slate-400', 'bg-blue-400 dark:bg-blue-300', 'bg-slate-300 dark:bg-slate-200'];
+    let colorIndex = 0;
+    Object.entries(brands).sort(([,a], [,b]) => b - a).forEach(([brand, count]) => {
+        const percentage = (count / watches.length) * 100;
+        const colorClass = colors[colorIndex % colors.length];
+        const segment = document.createElement('div'); segment.className = `${colorClass} h-full`; segment.style.width = `${percentage}%`; barContainer.appendChild(segment);
+        const legendItem = document.createElement('div'); legendItem.className = 'flex items-center gap-1'; legendItem.innerHTML = `<div class="w-2 h-2 rounded-full ${colorClass.split(' ')[0]}"></div><span>${esc(brand)} (${count})</span>`; legendContainer.appendChild(legendItem);
+        colorIndex++;
+    });
+}
+
+function renderCollection(watches) {
+    if (watches.length === 0) {
+        gallery.innerHTML = '';
+        document.getElementById('no-results').classList.remove('hidden');
+        return;
+    }
+    document.getElementById('no-results').classList.add('hidden');
+
+    gallery.innerHTML = watches.map(watch => {
+        const imageSrc = processImage(watch.ImageURL) || 'https://placehold.co/600x400/1e293b/475569?text=No+Image';
+        const isSold = isWatchSold(watch);
+        const soldPrice = getSoldPrice(watch);
+        const formattedPrice = formatCurrency(soldPrice);
+
+        const hasNotes = String(watch.Notes || '').trim() !== '';
+        const notesHtml = hasNotes ? `<div class="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800"><p class="text-sm text-slate-500 dark:text-slate-400 italic">"${esc(watch.Notes)}"</p></div>` : '';
+
+        const rawDate = getWatchDate(watch);
+        const displayDate = formatToISO(rawDate);
+
+        let gridHtml = '';
+        if (displayDate) {
+            gridHtml += `<div class="min-w-0 overflow-hidden"><span class="text-slate-400 dark:text-slate-500 block mb-0.5 truncate">Date Acquired</span><span class="font-medium text-slate-700 dark:text-slate-300 break-words">${esc(displayDate)}</span></div>`;
+        }
+
+        fieldNames(watch).forEach(key => {
+            if (IGNORE_KEYS.includes(key) || !watch[key] || String(watch[key]).trim() === '') return;
+            if (key === 'PurchaseDate' || key === 'Date' || key === 'Date Acquired' || key === 'Purchase Date') return;
+
+            gridHtml += `<div class="min-w-0 overflow-hidden"><span class="text-slate-400 dark:text-slate-500 block mb-0.5 truncate">${esc(key)}</span><span class="font-medium text-slate-700 dark:text-slate-300 break-words">${esc(watch[key])}</span></div>`;
+        });
+
+        // Top left badge for sold status
+        const soldBadgeHtml = isSold ? `
+            <div class="absolute top-3 left-3 z-10">
+                <span class="px-2.5 py-1 bg-amber-500 text-slate-950 font-black text-[11px] uppercase tracking-wider rounded-md shadow-md flex items-center gap-1">
+                    <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"></path></svg>
+                    Sold
+                </span>
+            </div>` : '';
+
+        // Price display banner if sold
+        const soldPriceDisplayHtml = (isSold && formattedPrice) ? `
+            <div class="mt-3 p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 flex items-center justify-between min-w-0">
+                <span class="text-xs font-semibold text-emerald-800 dark:text-emerald-400 uppercase tracking-wider flex items-center gap-1">
+                    <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                    Sold Price
+                </span>
+                <span class="text-sm font-bold text-emerald-700 dark:text-emerald-300 font-mono truncate ml-2">${esc(formattedPrice)}</span>
+            </div>` : '';
+
+        // Action buttons in overlay
+        let actionButtonsHtml = `
+            <button data-action="edit" data-id="${esc(watch._id)}" class="p-1.5 text-blue-600 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 transition-colors" title="Edit">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"></path></svg>
+            </button>`;
+
+        if (!isSold) {
+            actionButtonsHtml += `
+                <button data-action="sold" data-id="${esc(watch._id)}" class="p-1.5 text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-300 transition-colors" title="Mark as Sold">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z"></path></svg>
+                </button>`;
+        } else {
+            actionButtonsHtml += `
+                <button data-action="restore" data-id="${esc(watch._id)}" class="p-1.5 text-emerald-600 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300 transition-colors" title="Return to Collection">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6"></path></svg>
+                </button>`;
+        }
+
+        actionButtonsHtml += `
+            <button data-action="delete" data-id="${esc(watch._id)}" class="p-1.5 text-red-600 hover:text-red-800 dark:text-red-400 dark:hover:text-red-300 transition-colors" title="Delete">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
+            </button>`;
+
+        return `
+        <div class="bg-white dark:bg-slate-900 rounded-xl overflow-hidden shadow-sm hover:shadow-xl dark:shadow-none dark:hover:bg-slate-850 transition-all duration-300 border border-slate-200 dark:border-slate-800 flex flex-col group relative w-full max-w-full ${isSold ? 'border-amber-500/30 dark:border-amber-500/20' : ''}">
+            ${soldBadgeHtml}
+            ${isOwner ? `<div class="absolute top-2 right-2 z-10 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-300 bg-white/90 dark:bg-slate-900/90 backdrop-blur rounded-lg p-1 shadow-md">
+                ${actionButtonsHtml}
+            </div>` : ''}
+            <div class="h-56 sm:h-64 overflow-hidden bg-slate-100 dark:bg-slate-800 relative w-full">
+                <img src="${esc(imageSrc)}" alt="${esc(watch.Model)}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ${isSold ? 'filter brightness-95 saturate-[0.85]' : ''}">
+            </div>
+            <div class="p-4 sm:p-5 flex-1 flex flex-col min-w-0">
+                <div class="mb-2 min-w-0">
+                    <h3 class="text-[10px] font-bold text-blue-600 dark:text-blue-400 uppercase tracking-widest mb-1 truncate">${esc(watch.Brand || 'Unknown')}</h3>
+                    <h2 class="text-lg sm:text-xl font-bold text-slate-900 dark:text-white leading-tight break-words">${esc(watch.Model || 'Unknown')}</h2>
+                    <p class="text-xs text-slate-400 dark:text-slate-500 mt-1 font-mono break-all">${esc(watch.Reference)}</p>
+                </div>
+                ${soldPriceDisplayHtml}
+                ${notesHtml}
+                <div class="mt-auto pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 gap-2 text-xs min-w-0">
+                    ${gridHtml}
+                </div>
+            </div>
+        </div>`;
+    }).join('');
+}
+
+function showError(msg) {
+    loadingIndicator.classList.add('hidden');
+    $('error-message').classList.remove('hidden');
+    $('error-details').textContent = msg;
+    setStatus('Error', 'red');
+}
+
+// --- START ---
+if (!firebaseConfig.apiKey) {
+    showError('Firebase is not set up yet. Follow the steps in README.md.');
+} else {
+    const app = initializeApp(firebaseConfig);
+    auth = initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence] });
+    db = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
+    if (firebaseConfig.useEmulators) { // local testing only
+        connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+        connectFirestoreEmulator(db, '127.0.0.1', 8080);
+    }
+    onAuthStateChanged(auth, onUserChanged);
+}

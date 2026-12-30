@@ -14,6 +14,11 @@ service cloud.firestore {
       allow write: if isOwner();
     }
 
+    // What each watch cost, or that it was a gift. Only the owner can see or change this.
+    match /watchCosts/{watchId} {
+      allow read, write: if isOwner();
+    }
+
     // Never holds data. The app reads it to find out whether the signed-in user is the owner.
     match /private/access {
       allow get: if isOwner();

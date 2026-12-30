@@ -2,14 +2,16 @@ import {
     initializeApp, initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, onAuthStateChanged,
     signInWithEmailAndPassword, sendPasswordResetEmail, signOut, connectAuthEmulator,
     initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator,
-    collection, doc, query, where, onSnapshot, addDoc, updateDoc, deleteDoc, deleteField, FieldPath,
-    serverTimestamp, getDocFromServer
+    collection, doc, query, where, onSnapshot, updateDoc, deleteField, FieldPath,
+    serverTimestamp, writeBatch, getDocFromServer
 } from './vendor/firebase.js';
 import { firebaseConfig } from './firebase-config.js';
 
 // Each watch is one Firestore document in "watches". Its fields are the watch's details
 // ("Brand", "Case Size", any custom field...). Names starting with "_" are internal.
-const STANDARD_FIELDS = ['Brand', 'Model', 'Reference', 'Case Size', 'Lug-To-Lug', 'Movement', 'Purchase Date', 'ImageURL', 'Status', 'Sold Price', 'Notes'];
+const STANDARD_FIELDS = ['Brand', 'Model', 'Reference', 'Case Size', 'Lug-To-Lug', 'Movement', 'Purchase Date', 'ImageURL', 'Status', 'Sold Price', 'Sold Date', 'Notes'];
+// Kept in the owner-only "watchCosts" collection, never in the public watch itself.
+const PRIVATE_FIELDS = ['Purchase Price', 'Gift'];
 const DATE_KEYS = ['PurchaseDate', 'Date', 'Date Acquired', 'Purchase Date', 'Acquired'];
 const IGNORE_KEYS = ['Brand', 'Model', 'Reference', 'ImageURL', 'Notes', 'Status', 'status', 'Sold', 'sold', 'Sold Price', 'SoldPrice', 'Sale Price', 'SalePrice'];
 
@@ -30,6 +32,10 @@ let quickSoldId = null;
 let shownWatches = [];    // the gallery's current list, in order
 let fromServer = false;   // whether the list has been confirmed by the server
 let unsubscribe = null;
+let unsubscribeCosts = null;
+let costs = new Map();    // owner only: watch ID -> { price, gift }
+let costsReady = false;
+let costOriginal = { price: '', gift: false };
 let authRun = 0;
 
 // --- DOM ELEMENTS ---
@@ -100,13 +106,18 @@ function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+function today() {
+    const now = new Date();
+    return new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10); // local date, not UTC
+}
+
 function watchName(watch) {
     return `${watch?.Brand || ''} ${watch?.Model || ''}`.trim() || 'this watch';
 }
 
 // User-visible field names: standard ones first, then custom ones A-Z.
 function fieldNames(watch) {
-    const keys = Object.keys(watch).filter(key => !key.startsWith('_'));
+    const keys = Object.keys(watch).filter(key => !key.startsWith('_') && (key !== 'Sold Date' || isWatchSold(watch)));
     return [...STANDARD_FIELDS.filter(key => keys.includes(key)), ...keys.filter(key => !STANDARD_FIELDS.includes(key)).sort()];
 }
 
@@ -151,6 +162,58 @@ function formatCurrency(priceStr) {
     const num = parsePriceValue(trimmed);
     if (!/^[\d.,\s]+$/.test(trimmed) || num === 0) return trimmed;
     return '$' + num.toLocaleString('en-US');
+}
+
+function currencyOf(priceStr) {
+    const symbol = String(priceStr).replace(/[\d.,\s]/g, '').toUpperCase();
+    return { '': '$', USD: '$', US$: '$', EUR: '€', GBP: '£' }[symbol] || symbol;
+}
+
+function money(amount, currency) {
+    const digits = Number.isInteger(amount) ? 0 : 2;
+    return currency + Math.abs(amount).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+const signed = (amount, currency) => (amount < 0 ? '−' : '+') + money(amount, currency);
+
+// { amount, paid, currency }, or null unless the watch was bought and sold in the same currency.
+// Gifts have no purchase price, so they are never counted as profit.
+function getGain(watch) {
+    const cost = costs.get(watch._id);
+    const paid = parsePriceValue(cost?.price);
+    const sold = parsePriceValue(getSoldPrice(watch));
+    if (!isWatchSold(watch) || cost?.gift || !paid || !sold) return null;
+    const currency = currencyOf(cost.price);
+    if (currency !== currencyOf(getSoldPrice(watch))) return null;
+    return { amount: Math.round((sold - paid) * 100) / 100, paid, currency };
+}
+
+// Owner only: one line under the statistics, about the watches in the current tab.
+function renderCostSummary(watches) {
+    const isSoldTab = currentTab === 'sold';
+    const known = watches.map(w => ({ watch: w, cost: costs.get(w._id) })).filter(({ cost }) => cost);
+    const gifts = known.filter(({ cost }) => cost.gift).length;
+    const bought = known.filter(({ cost }) => !cost.gift && parsePriceValue(cost.price) > 0);
+    const gains = watches.map(getGain).filter(Boolean);
+    const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+    // Currencies are never added together.
+    const total = (items, format) => Object.entries(items.reduce((sums, [currency, amount]) => ({ ...sums, [currency]: (sums[currency] || 0) + amount }), {}))
+        .map(([currency, amount]) => format(Math.round(amount * 100) / 100, currency)).join(', ');
+
+    const parts = [];
+    if (isSoldTab && gains.length) parts.push(`Gain/loss: ${total(gains.map(g => [g.currency, g.amount]), signed)} on ${count(gains.length, 'purchased watch', 'purchased watches')}`);
+    if (!isSoldTab && bought.length) parts.push(`Spent: ${total(bought.map(({ cost }) => [currencyOf(cost.price), parsePriceValue(cost.price)]), money)} on ${count(bought.length, 'watch', 'watches')}`);
+    if (gifts) parts.push(count(gifts, 'gift or inherited', 'gifts or inherited'));
+    $('cost-summary').textContent = `🔒 ${parts.join(' · ')}`;
+    $('cost-summary').classList.toggle('hidden', !isOwner || !parts.length);
+}
+
+function costText(watch) {
+    const cost = costs.get(watch._id);
+    if (!isOwner || !cost) return '';
+    if (cost.gift) return '🔒 Gift or inherited';
+    const gain = getGain(watch);
+    return `🔒 Purchased for ${formatCurrency(cost.price)}` + (gain ? ` · ${gain.amount < 0 ? 'Loss' : 'Gain'}: ${money(gain.amount, gain.currency)} (${Math.abs(Math.round(gain.amount / gain.paid * 100))}%)` : '');
 }
 
 // Smart finder for Date
@@ -244,10 +307,21 @@ const watchRef = (id) => doc(db, 'watches', id);
 const findWatch = (id) => [...allWatches, ...deletedWatches].find(w => w._id === id);
 
 // Changes only the given fields. A blank value removes the field.
-function updateWatch(id, changes) {
+function changeArgs(changes) {
     const args = [new FieldPath('_updatedAt'), serverTimestamp()];
     Object.entries(changes).forEach(([key, value]) => args.push(new FieldPath(key), value === '' ? deleteField() : value));
-    return updateDoc(watchRef(id), ...args);
+    return args;
+}
+
+function updateWatch(id, changes) {
+    return updateDoc(watchRef(id), ...changeArgs(changes));
+}
+
+const costRef = (id) => doc(db, 'watchCosts', id);
+
+function putCost(batch, id, cost) {
+    if (cost.price || cost.gift) batch.set(costRef(id), { ...cost, _updatedAt: serverTimestamp() });
+    else batch.delete(costRef(id));
 }
 
 // Reports success only once the server has accepted the change. While offline, Firestore keeps
@@ -313,6 +387,19 @@ function subscribe() {
     });
 }
 
+function subscribeCosts() {
+    unsubscribeCosts?.();
+    unsubscribeCosts = null;
+    costs = new Map();
+    costsReady = false;
+    if (!isOwner) return;
+    unsubscribeCosts = onSnapshot(collection(db, 'watchCosts'), snap => {
+        costsReady = !(snap.empty && snap.metadata.fromCache);
+        costs = new Map(snap.docs.map(d => [d.id, d.data()]));
+        if (hasLoaded) { renderCostSummary(tabWatches()); renderDetail(); } // cards don't show prices, so leave them alone
+    }, err => { costsReady = false; console.error('Purchase prices are unavailable:', err); }); // the rest of the app still works
+}
+
 function showCollection() {
     hasLoaded = true;
     loadingIndicator.classList.add('hidden');
@@ -363,6 +450,7 @@ function applyUser(user, owner) {
     $('account-email').textContent = user?.email || '';
     $('account-uid').textContent = user?.uid || '';
     if (isOwner) closeModal(accountModal);
+    subscribeCosts();
     subscribe();
 }
 
@@ -411,9 +499,10 @@ $('sign-out-btn').addEventListener('click', async () => {
 });
 
 $('export-btn').addEventListener('click', async () => {
-    const headers = [...STANDARD_FIELDS, ...customFieldNames(allWatches)];
+    const headers = [...STANDARD_FIELDS, ...PRIVATE_FIELDS, ...customFieldNames(allWatches)];
+    const row = w => ({ ...w, 'Purchase Price': costs.get(w._id)?.price, Gift: costs.get(w._id)?.gift ? 'Yes' : '' });
     const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
-    const csv = '\ufeff' + [headers.map(cell), ...allWatches.map(w => headers.map(h => cell(w[h])))].map(row => row.join(',')).join('\r\n');
+    const csv = '\ufeff' + [headers.map(cell), ...allWatches.map(row).map(w => headers.map(h => cell(w[h])))].map(row => row.join(',')).join('\r\n');
     const file = new File([csv], `watches-${new Date().toISOString().slice(0, 10)}.csv`, { type: 'text/csv' });
     // Home Screen apps on iPhone cannot download files, so use the share sheet there.
     if (navigator.standalone && navigator.canShare?.({ files: [file] })) {
@@ -487,7 +576,10 @@ async function purge(id) {
     const name = watchName(findWatch(id));
     if (!confirm(`Permanently delete "${name}"? This cannot be undone.`)) return;
     try {
-        await confirmSave(deleteDoc(watchRef(id)), `"${name}" permanently deleted.`);
+        const batch = writeBatch(db);
+        batch.delete(watchRef(id));
+        if (costs.has(id)) batch.delete(costRef(id));
+        await confirmSave(batch.commit(), `"${name}" permanently deleted.`);
     } catch (err) {
         showToast(`Could not delete "${name}": ${describeError(err)}`, true);
     }
@@ -590,6 +682,8 @@ function renderDetail() {
     $('detail-reference').textContent = watch.Reference || '';
     $('detail-fields').innerHTML = fields.map(([name, value]) => `
         <div class="min-w-0"><dt class="text-slate-500 dark:text-slate-400 mb-0.5 break-words">${esc(name)}</dt><dd class="font-medium text-slate-800 dark:text-slate-200 break-words">${esc(value)}</dd></div>`).join('');
+    $('detail-cost').textContent = costText(watch);
+    $('detail-cost').classList.toggle('hidden', !costText(watch));
     $('detail-notes').textContent = watch.Notes || '';
     $('detail-notes').classList.toggle('hidden', !String(watch.Notes || '').trim());
 
@@ -639,6 +733,7 @@ function openSoldModal(id) {
     quickSoldId = id;
     $('quick-sold-watch-name').textContent = watchName(watch);
     quickSoldPrice.value = getSoldPrice(watch);
+    $('quick-sold-date').value = watch['Sold Date'] || today();
     openModal(soldModal);
     setTimeout(() => quickSoldPrice.focus(), 100);
 }
@@ -649,7 +744,7 @@ quickSoldForm.addEventListener('submit', async (e) => {
     confirmQuickSoldBtn.disabled = true;
     quickSoldSpinner.classList.remove('hidden');
     try {
-        await confirmSave(updateWatch(quickSoldId, { Status: 'Sold', 'Sold Price': quickSoldPrice.value.trim() }), `"${name}" marked as Sold.`);
+        await confirmSave(updateWatch(quickSoldId, { Status: 'Sold', 'Sold Price': quickSoldPrice.value.trim(), 'Sold Date': $('quick-sold-date').value }), `"${name}" marked as Sold.`);
         closeModal(soldModal);
         switchTab('sold');
     } catch (err) {
@@ -680,7 +775,7 @@ function addCustomInput(name, value = '') {
 $('add-field-btn').addEventListener('click', () => {
     const name = (prompt('Name of the new field, for example "Water Resistance":') || '').trim();
     if (!name) return;
-    const taken = [...STANDARD_FIELDS, ...IGNORE_KEYS, ...DATE_KEYS, ...[...customFields.querySelectorAll('input')].map(i => i.name)];
+    const taken = [...STANDARD_FIELDS, ...PRIVATE_FIELDS, ...IGNORE_KEYS, ...DATE_KEYS, ...[...customFields.querySelectorAll('input')].map(i => i.name)];
     if (name.startsWith('_') || name.length > 40) return alert('Use up to 40 characters, not starting with an underscore.');
     if (taken.some(t => t.toLowerCase() === name.toLowerCase())) return alert(`"${name}" already exists.`);
     addCustomInput(name).focus();
@@ -694,12 +789,28 @@ function openForm(watch) {
     STANDARD_FIELDS.forEach(name => { addForm.elements[name].value = watch?.[name] ?? ''; });
     addForm.elements['Purchase Date'].value = watch ? formatToISO(getWatchDate(watch)) : '';
     addForm.elements.Status.value = (watch ? isWatchSold(watch) : currentTab === 'sold') ? 'Sold' : 'In Collection';
+    const cost = costs.get(editId);
+    costOriginal = { price: cost?.price || '', gift: !!cost?.gift };
+    $('form-purchase-price').value = costOriginal.price;
+    $('form-gift').checked = costOriginal.gift;
+    $('form-gift').disabled = !costsReady;
+    $('cost-unavailable').classList.toggle('hidden', costsReady);
+    $('cost-unavailable').textContent = costsReady ? '' : 'Not available right now. If you are online, the Firestore rules need updating (see README.md).';
+    updateCostInput();
     editOriginal = readForm();
     addModal.querySelector('h3').textContent = editId ? 'Edit Watch' : 'Add New Watch';
     submitText.textContent = editId ? 'Save Changes' : 'Add Watch';
     formError.classList.add('hidden');
     openModal(addModal);
 }
+
+// A gift has no purchase price.
+function updateCostInput() {
+    const gift = $('form-gift').checked;
+    $('form-purchase-price').disabled = gift || !costsReady;
+    if (gift) $('form-purchase-price').value = '';
+}
+$('form-gift').addEventListener('change', updateCostInput);
 
 function readForm() {
     return Object.fromEntries([...new FormData(addForm)].map(([key, value]) => [key, value.trim()]));
@@ -718,13 +829,21 @@ addForm.addEventListener('submit', async (e) => {
     submitSpinner.classList.remove('hidden');
     const values = readForm();
     try {
+        const id = editId || doc(watchesRef()).id;
+        const cost = { price: $('form-purchase-price').value.trim(), gift: $('form-gift').checked };
+        const costChanged = cost.price !== costOriginal.price || cost.gift !== costOriginal.gift;
+        const batch = writeBatch(db); // the watch and its private price are saved together or not at all
+        if (costChanged) putCost(batch, id, cost);
         if (editId) {
             // Send only what was changed, so edits made on another device are not overwritten.
             const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== (editOriginal[key] ?? '')));
-            if (Object.keys(changes).length) await confirmSave(updateWatch(editId, changes), 'Watch updated.');
+            const changed = Object.keys(changes).length > 0;
+            if (changed) batch.update(watchRef(id), ...changeArgs(changes));
+            if (changed || costChanged) await confirmSave(batch.commit(), 'Watch updated.');
         } else {
             const watch = Object.fromEntries(Object.entries(values).filter(([, value]) => value !== ''));
-            await confirmSave(addDoc(watchesRef(), { ...watch, _deletedAt: null, _createdAt: serverTimestamp(), _updatedAt: serverTimestamp() }), 'Watch added.');
+            batch.set(watchRef(id), { ...watch, _deletedAt: null, _createdAt: serverTimestamp(), _updatedAt: serverTimestamp() });
+            await confirmSave(batch.commit(), 'Watch added.');
         }
         closeModal(addModal);
         switchTab(values.Status === 'Sold' ? 'sold' : 'active');
@@ -748,14 +867,13 @@ function updateBadges() {
     document.querySelectorAll('.sold-count-badge').forEach(el => el.textContent = soldCount);
 }
 
+const tabWatches = () => allWatches.filter(watch => isWatchSold(watch) === (currentTab === 'sold'));
+
 function filterAndRender() {
     updateBadges();
 
     // Filter by active tab (active vs sold)
-    const subset = allWatches.filter(watch => {
-        const sold = isWatchSold(watch);
-        return currentTab === 'sold' ? sold : !sold;
-    });
+    const subset = tabWatches();
 
     // Filter by search term
     const term = searchInput.value.toLowerCase();
@@ -768,6 +886,7 @@ function filterAndRender() {
 
     // Render analytics for current tab subset
     renderStats(subset);
+    renderCostSummary(subset);
 
     // Render cards
     shownWatches = filtered;

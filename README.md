@@ -15,6 +15,8 @@ A modern, serverless Progressive Web App (PWA) designed to track and visualize a
 
     Watch Details: Tap a watch for a large photo, full notes and every detail. Each watch has its own link you can share.
 
+    Private Purchase Prices: Record what you paid, or mark a watch as a gift. Only the signed-in owner sees this, along with the gain or loss on sold watches. Gifts are never counted as profit.
+
     Works Offline: Opens instantly, even without a connection, with the watches and photos already seen on that device.
 
     CSV Export: Download the whole collection from the Account menu.
@@ -75,6 +77,8 @@ npx tailwindcss@3.4.17 --minify -o styles.css
 ## 🗂 How the data is stored
 
 Each watch is a document in the `watches` collection, with fields such as `Brand`, `Case Size` and `Purchase Date` (YYYY-MM-DD), plus any custom fields added in the app. Names starting with `_` are internal; `_deletedAt` is set when a watch is deleted.
+
+Purchase prices and the gift mark are in `watchCosts`, under the same document ID as the watch. They are separate because anyone can read `watches`.
 
 `vendor/firebase.js` is the Firebase SDK (v13.5.1), bundled so the site can be hosted as plain files. To rebuild it:
 

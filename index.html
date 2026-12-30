@@ -55,6 +55,9 @@
         /* iOS draws date fields wider than their box unless the native look is off. */
         input[type="date"] { -webkit-appearance: none; appearance: none; display: block; min-width: 0; max-width: 100%; min-height: 2.625rem; }
         input[type="date"]::-webkit-date-and-time-value { text-align: left; }
+        /* On <html>, because that is what scrolls the page. The gutter stops a sideways jump on computers. */
+        html { scrollbar-gutter: stable; }
+        html.modal-open { overflow: hidden; }
         /* Forms and details scroll up and down only. */
         .modal-panel, #detail-panel { overflow-x: hidden; overscroll-behavior: contain; touch-action: pan-y pinch-zoom; }
         .modal-panel form, .modal-panel fieldset, .modal-panel .grid > * { min-width: 0; }
@@ -395,7 +398,7 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=6"></script>
+    <script type="module" src="app.js?v=7"></script>
     <script>
         // Kept apart from app.js so that updates still arrive if app.js itself ever breaks.
         if ('serviceWorker' in navigator) {

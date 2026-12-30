@@ -600,18 +600,25 @@ async function returnToCollection(id) {
 function openModal(modal) {
     toastBanner.classList.add('hidden'); // it would cover the form on a phone
     modal.classList.remove('hidden');
-    document.body.style.overflow = 'hidden';
+    document.documentElement.classList.add('modal-open');
 }
 function closeModal(modal) {
     modal.classList.add('hidden');
     // The details page may still be open underneath.
-    document.body.style.overflow = detailModal.classList.contains('hidden') ? '' : 'hidden';
+    document.documentElement.classList.toggle('modal-open', !detailModal.classList.contains('hidden'));
 }
 [[addModal, 'close-modal-btn'], [soldModal, 'close-sold-modal-btn'], [accountModal, 'close-account-btn']].forEach(([modal, closeId]) => {
     $(closeId).addEventListener('click', () => closeModal(modal));
     modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(modal); });
 });
 $('cancel-quick-sold-btn').addEventListener('click', () => closeModal(soldModal));
+
+// A swipe on a window with nothing to scroll would otherwise scroll the list behind it.
+[detailModal, addModal, soldModal, accountModal].forEach(modal => modal.addEventListener('touchmove', (e) => {
+    const panel = e.target.closest('.modal-panel, #detail-panel');
+    const canScroll = panel && panel.scrollHeight > panel.clientHeight;
+    if (!canScroll && e.touches.length === 1 && e.cancelable) e.preventDefault(); // two fingers: allow zooming
+}, { passive: false }));
 
 document.addEventListener('keydown', (e) => {
     const top = [accountModal, soldModal, addModal].find(modal => !modal.classList.contains('hidden'));

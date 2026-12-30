@@ -52,7 +52,13 @@
         .fade-in { animation: fadeIn 0.4s ease-in-out; }
         @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
         select { -webkit-appearance: none; appearance: none; }
-        input[type="date"] { min-width: 0; min-height: 2.625rem; }
+        /* iOS draws date fields wider than their box unless the native look is off. */
+        input[type="date"] { -webkit-appearance: none; appearance: none; display: block; min-width: 0; max-width: 100%; min-height: 2.625rem; }
+        input[type="date"]::-webkit-date-and-time-value { text-align: left; }
+        /* Forms and details scroll up and down only. */
+        .modal-panel, #detail-panel { overflow-x: hidden; overscroll-behavior: contain; touch-action: pan-y pinch-zoom; }
+        .modal-panel form, .modal-panel fieldset, .modal-panel .grid > * { min-width: 0; }
+        .modal-panel label { overflow-wrap: anywhere; }
         .modal-panel { max-height: 90vh; max-height: calc(100dvh - 2rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
         .detail-bar { padding-top: calc(env(safe-area-inset-top, 0px) + 0.5rem); }
         .detail-body { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 1.5rem); }
@@ -320,7 +326,7 @@
 
     <!-- Quick "Mark as Sold" Modal -->
     <div id="sold-modal" class="fixed inset-0 z-[100] hidden bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
-        <div class="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div class="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl modal-panel w-full max-w-md border border-slate-200 dark:border-slate-800 overflow-y-auto">
             <div class="p-6 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center">
                 <h3 class="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
                     <span class="p-1.5 bg-amber-100 dark:bg-amber-900/50 text-amber-600 dark:text-amber-400 rounded-lg">
@@ -389,7 +395,7 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=5"></script>
+    <script type="module" src="app.js?v=6"></script>
     <script>
         // Kept apart from app.js so that updates still arrive if app.js itself ever breaks.
         if ('serviceWorker' in navigator) {

@@ -13,20 +13,14 @@
     <link rel="icon" href="icon-180.png">
     <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
     
-    <script src="tailwind.js"></script>
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+    <link rel="modulepreload" href="vendor/firebase.js">
+    <link rel="modulepreload" href="firebase-config.js">
     <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    colors: {
-                        slate: {
-                            850: '#1e293b', 
-                            900: '#0f172a',
-                        }
-                    }
-                }
-            }
+        // Before the first paint, so dark mode does not flash white.
+        if (localStorage.getItem('theme') === 'dark' || (!('theme' in localStorage) && matchMedia('(prefers-color-scheme: dark)').matches)) {
+            document.documentElement.classList.add('dark');
         }
     </script>
 
@@ -74,6 +68,7 @@
             input, select, textarea { font-size: 16px !important; }
         }
     </style>
+    <link rel="stylesheet" href="styles.css">
 </head>
 <body class="bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 min-h-screen transition-colors duration-300 w-full overflow-x-hidden">
 
@@ -348,6 +343,16 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=2"></script>
+    <script type="module" src="app.js?v=3"></script>
+    <script>
+        // Kept apart from app.js so that updates still arrive if app.js itself ever breaks.
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                const isUpdate = !!navigator.serviceWorker.controller;
+                navigator.serviceWorker.register('sw.js').catch(() => {});
+                if (isUpdate) navigator.serviceWorker.controller.postMessage('check-for-update');
+            });
+        }
+    </script>
 </body>
 </html>

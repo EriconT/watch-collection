@@ -13,6 +13,8 @@ A modern, serverless Progressive Web App (PWA) designed to track and visualize a
 
     Live Sync: Changes appear on every open device, and edits made offline sync when the connection returns.
 
+    Works Offline: Opens instantly, even without a connection, with the watches and photos already seen on that device.
+
     CSV Export: Download the whole collection from the Account menu.
 
     Google Drive Integration: Automatically converts standard Drive sharing links into high-speed thumbnails.
@@ -58,11 +60,21 @@ Push to `main` with GitHub Pages enabled (**Settings > Pages**).
 - **Images not loading**: in Google Drive, set the file to "Anyone with the link".
 - **Undo a delete**: Account menu > Recently deleted.
 
+## 🛠 Changing the code
+
+`styles.css` contains only the Tailwind classes used in `index.html` and `app.js`. **After changing classes in either file, rebuild it:**
+
+```bash
+npx tailwindcss@3.4.17 --minify -o styles.css
+```
+
+`sw.js` keeps a copy of the app and its photos on the device, so it opens instantly and offline. After a new version is published, the next launch still shows the old one, downloads the update and offers a **Reload** button. If you add a new file the app needs, add it to `FILES` in `sw.js`.
+
 ## 🗂 How the data is stored
 
 Each watch is a document in the `watches` collection, with fields such as `Brand`, `Case Size` and `Purchase Date` (YYYY-MM-DD), plus any custom fields added in the app. Names starting with `_` are internal; `_deletedAt` is set when a watch is deleted.
 
-`vendor/firebase.js` is the Firebase SDK (v13.5.1), bundled so the app has no build step. To rebuild it:
+`vendor/firebase.js` is the Firebase SDK (v13.5.1), bundled so the site can be hosted as plain files. To rebuild it:
 
 ```bash
 npm install firebase@13.5.1 esbuild && npx esbuild vendor/firebase-entry.js --bundle --minify --format=esm --target=es2020 --legal-comments=eof --outfile=vendor/firebase.js

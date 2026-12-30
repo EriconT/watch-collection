@@ -339,8 +339,14 @@ async function checkOwner(user) {
 
 async function onUserChanged(user) {
     const run = ++authRun;
+    // Known owner on this device: show everything now and confirm in the background.
+    const known = !!user && localStorage.getItem('ownerUid') === user.uid;
+    if (known) applyUser(user, true);
     const owner = await checkOwner(user);
-    if (run !== authRun) return;
+    if (run === authRun && !(known && owner)) applyUser(user, owner);
+}
+
+function applyUser(user, owner) {
     isOwner = owner;
     allWatches = [];
     deletedWatches = [];
@@ -436,7 +442,11 @@ $('trash-list').addEventListener('click', (e) => {
 
 // Photos that fail to load get the placeholder. "error" does not bubble, hence the capture.
 gallery.addEventListener('error', (e) => {
-    if (e.target.tagName === 'IMG' && e.target.src !== NO_IMAGE) e.target.src = NO_IMAGE;
+    const img = e.target;
+    if (img.tagName !== 'IMG' || img.src === NO_IMAGE) return;
+    const { src } = img;
+    window.caches?.open('photos').then(cache => cache.delete(src)).catch(() => {}); // retry it next time
+    img.src = NO_IMAGE;
 }, true);
 
 // --- WATCH ACTIONS ---
@@ -830,6 +840,10 @@ function showError(msg) {
 }
 
 // --- START ---
+navigator.serviceWorker?.addEventListener('message', (e) => {
+    if (e.data === 'updated') showToast('A new version of the app is ready.', false, { label: 'Reload', run: () => location.reload() });
+});
+
 if (!firebaseConfig.apiKey) {
     showError('Firebase is not set up yet. Follow the steps in README.md.');
 } else {

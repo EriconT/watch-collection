@@ -3,15 +3,17 @@ import {
     signInWithEmailAndPassword, sendPasswordResetEmail, signOut, connectAuthEmulator,
     initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator,
     collection, doc, query, where, onSnapshot, addDoc, updateDoc, deleteDoc, deleteField, FieldPath,
-    serverTimestamp, writeBatch, getDocsFromServer, getDocFromServer
+    serverTimestamp, getDocFromServer
 } from './vendor/firebase.js';
-import { firebaseConfig, SHEET_IMPORT_URL } from './firebase-config.js';
+import { firebaseConfig } from './firebase-config.js';
 
 // Each watch is one Firestore document in "watches". Its fields are the watch's details
 // ("Brand", "Case Size", any custom field...). Names starting with "_" are internal.
 const STANDARD_FIELDS = ['Brand', 'Model', 'Reference', 'Case Size', 'Lug-To-Lug', 'Movement', 'Purchase Date', 'ImageURL', 'Status', 'Sold Price', 'Notes'];
 const DATE_KEYS = ['PurchaseDate', 'Date', 'Date Acquired', 'Purchase Date', 'Acquired'];
 const IGNORE_KEYS = ['Brand', 'Model', 'Reference', 'ImageURL', 'Notes', 'Status', 'status', 'Sold', 'sold', 'Sold Price', 'SoldPrice', 'Sale Price', 'SalePrice'];
+
+const NO_IMAGE = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400"><rect width="600" height="400" fill="#1e293b"/><text x="300" y="210" fill="#94a3b8" font-family="sans-serif" font-size="28" text-anchor="middle">No image</text></svg>');
 
 // --- STATE ---
 let auth = null;
@@ -55,14 +57,13 @@ const confirmQuickSoldBtn = $('confirm-quick-sold-btn');
 const quickSoldSpinner = $('quick-sold-spinner');
 const accountModal = $('account-modal');
 const signInMessage = $('sign-in-message');
-const importBtn = $('import-btn');
 const htmlElement = document.documentElement;
 
 function showToast(msg, isError = false, action = null) {
     const color = isError ? 'red' : 'blue';
     toastBanner.className = {
-        red: 'mb-6 p-4 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-300 flex items-center justify-between text-sm fade-in',
-        blue: 'mb-6 p-4 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300 flex items-center justify-between text-sm fade-in'
+        red: 'p-4 rounded-xl shadow-lg bg-red-50 dark:bg-red-950 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-300 flex items-center justify-between text-sm fade-in',
+        blue: 'p-4 rounded-xl shadow-lg bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300 flex items-center justify-between text-sm fade-in'
     }[color];
     $('toast-message').textContent = msg;
     toastAction.classList.toggle('hidden', !action);
@@ -272,7 +273,9 @@ function describeError(err) {
 
 function setStatus(text, color) {
     statusBadge.textContent = text;
-    statusBadge.className = 'hidden md:block px-3 py-1 rounded-full text-xs font-medium mr-1 ' + {
+    // Phones have little room, so there it shows only when something is wrong.
+    const needsAttention = color === 'amber' || color === 'red';
+    statusBadge.className = (needsAttention ? 'block' : 'hidden md:block') + ' px-3 py-1 rounded-full text-xs font-medium mr-1 ' + {
         blue: 'bg-blue-50 dark:bg-slate-800 text-blue-600 dark:text-blue-400 animate-pulse',
         green: 'bg-green-50 text-green-600 dark:bg-green-900/30 dark:text-green-400',
         amber: 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400',
@@ -310,7 +313,6 @@ function showCollection() {
     hasLoaded = true;
     loadingIndicator.classList.add('hidden');
     $('error-message').classList.add('hidden');
-    $('import-panel').classList.toggle('hidden', !(isOwner && SHEET_IMPORT_URL && allWatches.length + deletedWatches.length === 0));
     gallery.classList.remove('hidden');
     dashboard.classList.remove('hidden');
     searchInput.disabled = false;
@@ -318,44 +320,6 @@ function showCollection() {
     renderTrash();
     filterAndRender();
 }
-
-// --- ONE-TIME IMPORT FROM THE OLD GOOGLE SHEET ---
-importBtn.addEventListener('click', async () => {
-    importBtn.disabled = true;
-    importBtn.textContent = 'Importing...';
-    try {
-        if (!(await getDocsFromServer(watchesRef())).empty) throw new Error('the database already has watches in it.');
-        const response = await fetch(SHEET_IMPORT_URL, { cache: 'no-store' });
-        if (!response.ok) throw new Error('the Google Sheet could not be read.');
-        const rows = await response.json();
-        if (!Array.isArray(rows)) throw new Error('the Google Sheet returned an error.');
-
-        const batch = writeBatch(db); // all or nothing
-        let count = 0;
-        rows.forEach(row => {
-            const watch = {};
-            Object.entries(row).forEach(([key, value]) => {
-                const name = key.trim();
-                const text = String(value ?? '').trim();
-                if (!name || name === 'row' || name.startsWith('_') || text === '') return;
-                watch[name] = DATE_KEYS.includes(name) ? formatToISO(text) : text;
-            });
-            if (Object.keys(watch).length === 0) return;
-            if (!watch.Status) watch.Status = 'In Collection';
-            batch.set(watchRef(`sheet-row-${row.row}`), { ...watch, _deletedAt: null, _createdAt: serverTimestamp(), _updatedAt: serverTimestamp() });
-            count++;
-        });
-        await batch.commit();
-        const saved = (await getDocsFromServer(watchesRef())).size;
-        if (saved !== count) throw new Error(`expected ${count} watches but found ${saved}.`);
-        showToast(`✓ Imported ${count} watches from the Google Sheet.`);
-    } catch (err) {
-        showToast(`Import failed: ${describeError(err)}`, true);
-    } finally {
-        importBtn.disabled = false;
-        importBtn.textContent = 'Import from Google Sheet';
-    }
-});
 
 // --- ACCOUNT ---
 async function checkOwner(user) {
@@ -470,6 +434,11 @@ $('trash-list').addEventListener('click', (e) => {
     else purge(btn.dataset.id);
 });
 
+// Photos that fail to load get the placeholder. "error" does not bubble, hence the capture.
+gallery.addEventListener('error', (e) => {
+    if (e.target.tagName === 'IMG' && e.target.src !== NO_IMAGE) e.target.src = NO_IMAGE;
+}, true);
+
 // --- WATCH ACTIONS ---
 gallery.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
@@ -520,6 +489,7 @@ async function returnToCollection(id) {
 
 // --- MODALS ---
 function openModal(modal) {
+    toastBanner.classList.add('hidden'); // it would cover the form on a phone
     modal.classList.remove('hidden');
     document.body.style.overflow = 'hidden';
 }
@@ -762,7 +732,7 @@ function renderCollection(watches) {
     document.getElementById('no-results').classList.add('hidden');
 
     gallery.innerHTML = watches.map(watch => {
-        const imageSrc = processImage(watch.ImageURL) || 'https://placehold.co/600x400/1e293b/475569?text=No+Image';
+        const imageSrc = processImage(watch.ImageURL) || NO_IMAGE;
         const isSold = isWatchSold(watch);
         const soldPrice = getSoldPrice(watch);
         const formattedPrice = formatCurrency(soldPrice);
@@ -830,11 +800,11 @@ function renderCollection(watches) {
         return `
         <div class="bg-white dark:bg-slate-900 rounded-xl overflow-hidden shadow-sm hover:shadow-xl dark:shadow-none dark:hover:bg-slate-850 transition-all duration-300 border border-slate-200 dark:border-slate-800 flex flex-col group relative w-full max-w-full ${isSold ? 'border-amber-500/30 dark:border-amber-500/20' : ''}">
             ${soldBadgeHtml}
-            ${isOwner ? `<div class="absolute top-2 right-2 z-10 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-300 bg-white/90 dark:bg-slate-900/90 backdrop-blur rounded-lg p-1 shadow-md">
+            ${isOwner ? `<div class="absolute top-2 right-2 z-10 flex gap-1 card-actions transition-opacity duration-300 bg-white/90 dark:bg-slate-900/90 backdrop-blur rounded-lg p-1 shadow-md">
                 ${actionButtonsHtml}
             </div>` : ''}
             <div class="h-56 sm:h-64 overflow-hidden bg-slate-100 dark:bg-slate-800 relative w-full">
-                <img src="${esc(imageSrc)}" alt="${esc(watch.Model)}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ${isSold ? 'filter brightness-95 saturate-[0.85]' : ''}">
+                <img loading="lazy" src="${esc(imageSrc)}" alt="${esc(watch.Model)}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ${isSold ? 'filter brightness-95 saturate-[0.85]' : ''}">
             </div>
             <div class="p-4 sm:p-5 flex-1 flex flex-col min-w-0">
                 <div class="mb-2 min-w-0">

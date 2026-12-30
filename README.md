@@ -36,14 +36,7 @@ The data lives in [Firebase Firestore](https://firebase.google.com/docs/firestor
 
 The values in `firebase-config.js` are not secret. The rules are what protect the data: anyone can view watches, only your account can change them. To make viewing private too, follow the comment in `firestore.rules`.
 
-### 2. Move the data from the old Google Sheet
-
-1. Open the app, tap the account icon and sign in.
-2. Tap **Import from Google Sheet**. The button only appears while the database is empty, and the sheet is not changed.
-3. Check the result, then **turn off the old backend**: in Apps Script, **Deploy > Manage deployments > Archive**. Until you do, anyone with the old address can still edit the sheet. If the sheet was published to the web, also stop that under **File > Share > Publish to web**.
-4. Set `SHEET_IMPORT_URL` to `''` in `firebase-config.js`.
-
-### 3. Publish
+### 2. Publish
 
 Push to `main` with GitHub Pages enabled (**Settings > Pages**).
 

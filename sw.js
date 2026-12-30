@@ -4,7 +4,7 @@
 const SHELL = 'shell';
 const PHOTOS = 'photos';
 const MAX_PHOTOS = 200;
-const FILES = ['./', 'styles.css', 'app.js', 'firebase-config.js', 'vendor/firebase.js', 'manifest.webmanifest', 'icon-180.png'];
+const FILES = ['./', 'styles.css', 'app.js', 'firebase-config.js', 'vendor/firebase.js', 'manifest.webmanifest', 'icon-180.png', 'fonts/archivo.woff2'];
 
 async function download() {
     const responses = await Promise.all(FILES.map(file => fetch(file, { cache: 'no-cache' })));

@@ -7,13 +7,15 @@ A modern, serverless Progressive Web App (PWA) designed to track and visualize a
 
     Secure Editing: Anyone with the link can view, but only the signed-in owner can add, edit or delete. Deleted watches can be restored.
 
-    Sold Watches & Archive: Mark watches as "Sold" and record the realization price. Sold watches automatically move out of the active collection into a dedicated Sold Archive view with specialized sold analytics.
+    Sold Watches & Archive: Mark watches as "Sold" and record the realization price. Sold watches move out of the collection into their own Sold list, with their own statistics.
 
-    Smart Sorting: Sort the collection by Date (Newest/Oldest), Brand (A-Z), Case Size (Small/Large), or Sold Price (High/Low).
+    Timeline: See the collection year by year, with the story of each watch. A purchase date of 1 January means "some time that year", so only the year is shown.
+
+    Quick Filters and Sorting: Filter by movement with one tap, and sort by Date (Newest/Oldest), Brand (A-Z), Case Size (Small/Large), or Sold Price (High/Low).
 
     Live Sync: Changes appear on every open device, and edits made offline sync when the connection returns.
 
-    Watch Details: Tap a watch for a large photo, full notes and every detail. Each watch has its own link you can share.
+    Watch Details: Tap a watch for a large photo, its story and every detail. On a computer these stay open in a panel beside the list. Each watch has its own link you can share.
 
     Private Purchase Prices: Record what you paid, or mark a watch as a gift. Only the signed-in owner sees this, along with the gain or loss on sold watches. Gifts are never counted as profit.
 
@@ -25,7 +27,9 @@ A modern, serverless Progressive Web App (PWA) designed to track and visualize a
 
     Google Drive Integration: Automatically converts standard Drive sharing links into high-speed thumbnails.
 
-    Collection Analytics: Real-time stats on total pieces, favorite brands, most common movements, latest acquisitions, and total realized sold value.
+    Stats: Brands, movements and case sizes, sales totals, and a reminder of watches with no case size yet.
+
+    Light and Dark: Follows the device, or choose one in the Account menu.
 
     iOS Native Experience: Optimized for "Add to Home Screen" on iPhone with a custom icon and full-screen display.
 
@@ -68,7 +72,7 @@ Push to `main` with GitHub Pages enabled (**Settings > Pages**).
 
 ## 🛠 Changing the code
 
-`styles.css` contains only the Tailwind classes used in `index.html` and `app.js`. **After changing classes in either file, rebuild it:**
+The colors are set once for light and once for dark, at the top of the `<style>` block in `index.html`. `styles.css` contains only the Tailwind classes used in `index.html` and `app.js`. **After changing classes in either file, rebuild it:**
 
 ```bash
 npx tailwindcss@3.4.17 --minify -o styles.css
@@ -95,6 +99,8 @@ npm install firebase@13.5.1 esbuild && npx esbuild vendor/firebase-entry.js --bu
     Frontend: HTML5, Vanilla JavaScript
 
     Styling: Tailwind CSS (bundled)
+
+    Typeface: Archivo, in `fonts/` (SIL Open Font License)
 
     Backend: Firebase Firestore and Authentication
 
